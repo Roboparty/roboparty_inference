@@ -1,6 +1,6 @@
 inference_node:
     ros__parameters:
-        model_names: ["policy_run.onnx"]
+        model_names: ["policy_amp.onnx"]
         obs_layouts:
           - "ang_vel:3, gravity_b:3, cmd_vel:3, dof_pos:24, dof_vel:24, last_action:24"
         frame_stacks: [3]
@@ -18,9 +18,9 @@ inference_node:
         action_scale: [0.25]
         usd2urdf: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23]
         clip_cmd:
-            [-0.5, 0.8,
+            [-0.5, 3.0,
              -0.5, 0.5,
-             -1.2, 1.2]
+             -1.0, 1.0]
         joint_default_angle:
             [-0.1, 0.0, 0.0, -0.3, -0.2, 0.0,
               0.1, 0.0, 0.0, 0.3, -0.2, 0.0,

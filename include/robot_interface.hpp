@@ -123,6 +123,9 @@ class RobotInterface {
     // Protected by command_mutex_; refresh may send a zero MIT command.
     bool control_started_ = false;
     std::vector<int> close_chain_joint_idx_, motor2urdf_;
+    // Protected by motors_mutex_. Feedback is multi-turn after power-on init into [-pi, pi),
+    // so the 2*pi turn per motor is resolved once by refresh_joints_impl() after each enable.
+    std::vector<float> joint_turn_;
 
     void setup_motors();
     void setup_imu();

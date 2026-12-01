@@ -14,10 +14,6 @@ static float wrap_joint(float position) {
     return wrapped >= static_cast<float>(M_PI) ? wrapped - kTwoPi : wrapped;
 }
 
-static float unwrap_target(float target, float current_position) {
-    return target + kTwoPi * std::round((current_position - target) / kTwoPi);
-}
-
 RobotInterface::RobotInterface(const std::string& config_file, double control_dt) {
     if (control_dt <= 0.0) {
         throw std::invalid_argument("control_dt must be greater than zero");
@@ -100,6 +96,7 @@ RobotInterface::RobotInterface(const std::string& config_file, double control_dt
     motor_kp_target_  = std::vector<float>(motors_cfg_->motor_id_.size(), 0.0);
     motor_kd_target_  = std::vector<float>(motors_cfg_->motor_id_.size(), 0.0);
     motor_tau_target_ = std::vector<float>(motors_cfg_->motor_id_.size(), 0.0);
+    joint_turn_ = std::vector<float>(motors_cfg_->motor_id_.size(), 0.0);
 }
 
 void RobotInterface::setup_motors(){
@@ -153,7 +150,7 @@ void RobotInterface::read_joints() {
         for (size_t idx = 0; idx < motors_.size(); ++idx) {
             const auto& motor = motors_[idx];
             const float sign = static_cast<float>(robot_cfg_->motor_sign_[idx]);
-            joint_q_[motor2urdf_[idx]] = wrap_joint(motor->get_motor_pos() * sign);
+            joint_q_[motor2urdf_[idx]] = motor->get_motor_pos() * sign - joint_turn_[idx];
             joint_vel_[motor2urdf_[idx]] = motor->get_motor_spd() * robot_cfg_->motor_sign_[idx];
             joint_tau_[motor2urdf_[idx]] = motor->get_motor_current() * robot_cfg_->motor_sign_[idx];
         }
@@ -217,7 +214,7 @@ void RobotInterface::apply_action(const std::vector<float>& p,
                 const float motor_vel = motor->get_motor_spd();
                 const float motor_tau = motor->get_motor_current();
                 const float sign = static_cast<float>(robot_cfg_->motor_sign_[idx]);
-                joint_q_[motor2urdf_[idx]] = wrap_joint(motor_pos * sign);
+                joint_q_[motor2urdf_[idx]] = motor_pos * sign - joint_turn_[idx];
                 joint_vel_[motor2urdf_[idx]] = motor_vel * robot_cfg_->motor_sign_[idx];
                 joint_tau_[motor2urdf_[idx]] = motor_tau * robot_cfg_->motor_sign_[idx];
             }
@@ -411,6 +408,14 @@ void RobotInterface::refresh_joints_impl() {
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
+    {
+        std::unique_lock<std::mutex> motor_lock(motors_mutex_);
+        for (size_t idx = 0; idx < motors_.size(); ++idx) {
+            const float sign = static_cast<float>(robot_cfg_->motor_sign_[idx]);
+            const float position = motors_[idx]->get_motor_pos() * sign;
+            joint_turn_[idx] = position - wrap_joint(position);
+        }
+    }
     read_joints();
 }
 
@@ -474,8 +479,7 @@ void RobotInterface::motors_mit_cmd() {
                     : idx - start_count;
                 if (slot >= 8) continue;
                 const float sign = static_cast<float>(robot_cfg_->motor_sign_[idx]);
-                const float motor_target = motor_pos_target_[idx] * sign;
-                pos[slot] = unwrap_target(motor_target, motors_[idx]->get_motor_pos());
+                pos[slot] = (motor_pos_target_[idx] + joint_turn_[idx]) * sign;
                 vel[slot] = motor_vel_target_[idx] * sign;
                 kp[slot]  = motor_kp_target_[idx];
                 kd[slot]  = motor_kd_target_[idx];
@@ -485,8 +489,7 @@ void RobotInterface::motors_mit_cmd() {
         } else {
             for (size_t idx = start_count; idx < end_count; ++idx) {
                 const float sign = static_cast<float>(robot_cfg_->motor_sign_[idx]);
-                const float motor_target = unwrap_target(
-                    motor_pos_target_[idx] * sign, motors_[idx]->get_motor_pos());
+                const float motor_target = (motor_pos_target_[idx] + joint_turn_[idx]) * sign;
                 motors_[idx]->motor_mit_cmd(motor_target,
                                              motor_vel_target_[idx] * sign,
                                              motor_kp_target_[idx],

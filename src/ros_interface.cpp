@@ -405,6 +405,8 @@ void InferenceNode::subs_joy_callback(const std::shared_ptr<sensor_msgs::msg::Jo
             if (supports_interrupt()) {
                 switch_while_paused([this]() {
                     std::unique_lock<std::mutex> lock(mode_mutex_);
+                    // Every enable holds the current arm pose until a new reference arrives.
+                    interrupt_topic_received_.store(false);
                     is_interrupt_.store(!is_interrupt_.load());
                     RCLCPP_INFO(this->get_logger(), "Interrupt mode %s", is_interrupt_.load() ? "enabled" : "disabled");
                 });

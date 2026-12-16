@@ -25,11 +25,8 @@ def launch_setup(context, *args, **kwargs):
 
     policy_file = policy if policy.endswith(".yaml") else f"{policy}.yaml"
 
-    robot_dir = os.path.join(
-        get_package_share_directory("roboparty_inference"),
-        "robots",
-        robot,
-    )
+    pkg_share = get_package_share_directory("roboparty_inference")
+    robot_dir = os.path.join(pkg_share, "robots", robot)
     robot_config = os.path.join(robot_dir, "robot.yaml")
     policy_config = os.path.join(robot_dir, "configs", policy_file)
 
@@ -69,10 +66,9 @@ def launch_setup(context, *args, **kwargs):
             executable="inference_node",
             name="inference_node",
             parameters=[
-                policy_config,
                 Parameter("robot_name", robot, value_type=str),
-                Parameter("policy_name", policy, value_type=str),
                 Parameter("robot_config", robot_config, value_type=str),
+                Parameter("policy_config", policy_config, value_type=str),
                 Parameter("model_dir", os.path.join(robot_dir, "models"), value_type=str),
                 Parameter("motion_dir", os.path.join(robot_dir, "motions"), value_type=str),
                 Parameter("latent_dir", os.path.join(robot_dir, "latents"), value_type=str),

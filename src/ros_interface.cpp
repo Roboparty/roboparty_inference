@@ -62,22 +62,26 @@ void InferenceNode::subs_joy_callback(const std::shared_ptr<sensor_msgs::msg::Jo
     if (events[JoyAction::ToggleInference]) {
         run(is_running_ ? &InferenceNode::stop_inference : &InferenceNode::start_inference);
     }
-    const auto select_entry = [&](size_t offset) {
-        selected_entry_idx_ = (selected_entry_idx_ + offset) % playback_.size();
-        RCLCPP_INFO(get_logger(), "Selected %s", playback_.entry(selected_entry_idx_).name.c_str());
-    };
-    if (events[JoyAction::SelectPrev]) select_entry(playback_.size() - 1);
-    if (events[JoyAction::SelectNext]) select_entry(1);
-    if (!events[JoyAction::Play] && !events[JoyAction::Return]) return;
-    if (!is_running_) {
-        if (events[JoyAction::Play]) RCLCPP_WARN(get_logger(), "Start inference before playing an entry");
-        return;
+    const auto count = playback_.size();
+    if (events.selected_entry) select_entry(*events.selected_entry);
+    else if (events[JoyAction::SelectPrev]) select_entry((selected_entry_idx_ + count - 1) % count);
+    else if (events[JoyAction::SelectNext]) select_entry((selected_entry_idx_ + 1) % count);
+
+    if (events[JoyAction::Return]) request_switch(SwitchRequestType::Return);
+    else if (events[JoyAction::Play] && !request_switch(SwitchRequestType::Play)) {
+        RCLCPP_WARN(get_logger(), "Start inference before playing an entry");
     }
-    if (events[JoyAction::Return]) {
-        set_pending_switch({SwitchRequestType::Return, 0});
-    } else {
-        set_pending_switch({SwitchRequestType::Play, selected_entry_idx_});
-    }
+}
+
+void InferenceNode::select_entry(size_t index) {
+    selected_entry_idx_ = index;
+    RCLCPP_INFO(get_logger(), "Selected %s", playback_.entry(index).name.c_str());
+}
+
+bool InferenceNode::request_switch(SwitchRequestType type) {
+    if (!is_running_ || playback_.size() == 0) return false;
+    set_pending_switch({type, type == SwitchRequestType::Play ? selected_entry_idx_ : 0});
+    return true;
 }
 
 // [root xyz, root quat wxyz, joints in policy order], root pose in the publisher's world.

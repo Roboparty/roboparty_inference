@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdint>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -30,6 +31,16 @@ public:
     void add(Entry entry) { entries_.push_back(std::move(entry)); }
     size_t size() const { return entries_.size(); }
     const Entry& entry(size_t i) const { return entries_[i]; }
+    size_t entry_index(const std::string& name) const {
+        size_t index = inactive;
+        for (size_t i = 0; i < entries_.size(); ++i) {
+            if (entries_[i].name != name) continue;
+            if (index != inactive) throw std::runtime_error("Ambiguous playback entry: " + name);
+            index = i;
+        }
+        if (index == inactive) throw std::runtime_error("Unknown playback entry: " + name);
+        return index;
+    }
     const Entry* active() const { return active_ < entries_.size() ? &entries_[active_] : nullptr; }
     int policy_index() const {
         const auto* entry = active();

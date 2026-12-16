@@ -3,12 +3,14 @@
 
 #pragma once
 
+#include "playback.hpp"
 #include <yaml-cpp/yaml.h>
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -29,17 +31,18 @@ enum class JoyAction : size_t {
 
 struct JoyEvents {
     std::array<bool, static_cast<size_t>(JoyAction::Count)> triggered{};
+    std::optional<size_t> selected_entry;
     bool operator[](JoyAction action) const { return triggered[static_cast<size_t>(action)]; }
 };
 
 // XInput gamepad mapper with YAML-remappable cmd_vel axes and discrete action bindings.
 class JoyMapper {
 public:
-    void load_file(const std::string& path, size_t entry_count) {
-        reset_defaults();
-        if (entry_count == 0) action_count_ = static_cast<size_t>(JoyAction::Play);
-        else if (entry_count == 1) action_count_ = static_cast<size_t>(JoyAction::SelectPrev);
-        else action_count_ = kActionCount;
+    void load_file(const std::string& path, const Playback& playback) {
+        size_t action_count = kActionCount;
+        if (playback.size() == 0) action_count = static_cast<size_t>(JoyAction::Play);
+        else if (playback.size() == 1) action_count = static_cast<size_t>(JoyAction::SelectPrev);
+        reset_defaults(action_count);
         if (path.empty()) return;
         YAML::Node root;
         try {
@@ -53,9 +56,9 @@ public:
         }
         for (const auto& kv : root) {
             const std::string section = kv.first.as<std::string>();
-            if (section != "cmd_vel" && section != "actions") {
+            if (section != "cmd_vel" && section != "actions" && section != "shortcuts") {
                 throw std::runtime_error("Unsupported joy config section '" + section +
-                                         "' (expected 'cmd_vel' or 'actions')");
+                                         "' (expected 'cmd_vel', 'actions' or 'shortcuts')");
             }
             if (!kv.second.IsMap()) throw std::runtime_error("joy config '" + section + "' must be a map");
             for (const auto& item : kv.second) {
@@ -66,21 +69,26 @@ public:
                         throw std::runtime_error("Unsupported joy cmd_vel key '" + key + "' (expected vx, vy, or vyaw)");
                     }
                     cmd_vel_[idx] = parse_cmd_axis(item.second, key);
+                } else if (section == "shortcuts") {
+                    auto binding = parse_binding(key);
+                    if (binding.inputs.empty()) throw std::runtime_error("Empty joy shortcut");
+                    binding.entry = playback.entry_index(item.second.as<std::string>());
+                    actions_.push_back(std::move(binding));
                 } else {
                     const auto it = std::find_if(kActions.begin(), kActions.end(),
                                                  [&](const auto& action) { return action.name == key; });
                     if (it == kActions.end()) throw std::runtime_error("Unsupported joy action '" + key + "'");
                     const auto binding = item.second.IsNull() ? "" : item.second.as<std::string>();
-                    actions_[it - kActions.begin()] = parse_binding(binding);
+                    const size_t i = it - kActions.begin();
+                    if (i < action_count) actions_[i] = parse_binding(binding);
                 }
             }
         }
-        for (size_t i = 0; i < action_count_; ++i) {
+        for (size_t i = 0; i < actions_.size(); ++i) {
             if (actions_[i].inputs.empty()) continue;
-            for (size_t j = i + 1; j < action_count_; ++j) {
+            for (size_t j = i + 1; j < actions_.size(); ++j) {
                 if (actions_[i].inputs == actions_[j].inputs) {
-                    throw std::runtime_error("Conflicting joy binding '" + actions_[i].display + "' for '" +
-                                             kActions[i].name + "' and '" + kActions[j].name + "'; update joy_config");
+                    throw std::runtime_error("Conflicting joy binding '" + actions_[i].display + "'");
                 }
             }
         }
@@ -109,33 +117,34 @@ public:
 
     JoyEvents process_actions(const std::vector<float>& axes, const std::vector<int32_t>& buttons) {
         JoyEvents events;
-        for (size_t i = 0; i < action_count_; ++i) {
-            auto& binding = actions_[i];
+        for (auto& binding : actions_) {
             const bool pressed = is_active(binding, axes, buttons);
-            events.triggered[i] = pressed && !binding.active;
+            binding.triggered = pressed && !binding.active;
             binding.active = pressed;
         }
         // A held chord suppresses any shorter binding it contains.
-        for (size_t i = 0; i < action_count_; ++i) {
-            if (!events.triggered[i]) continue;
-            const auto& inputs = actions_[i].inputs;
-            for (size_t j = 0; j < action_count_; ++j) {
-                const auto& chord = actions_[j].inputs;
-                if (actions_[j].active && chord.size() > inputs.size() &&
-                    std::includes(chord.begin(), chord.end(), inputs.begin(), inputs.end())) {
-                    events.triggered[i] = false;
-                    break;
-                }
-            }
+        for (size_t i = 0; i < actions_.size(); ++i) {
+            const auto& binding = actions_[i];
+            if (!binding.triggered) continue;
+            const auto& inputs = binding.inputs;
+            if (std::any_of(actions_.begin(), actions_.end(), [&](const Binding& other) {
+                    const auto& chord = other.inputs;
+                    return other.active && chord.size() > inputs.size() &&
+                           std::includes(chord.begin(), chord.end(), inputs.begin(), inputs.end());
+                })) continue;
+            if (binding.entry) events.selected_entry = binding.entry;
+            else events.triggered[i] = true;
         }
         return events;
     }
 
-    std::string controls() const {
+    std::string controls(const Playback& playback) const {
         std::string res = "手柄控制说明";
-        for (size_t i = 0; i < action_count_; ++i) {
-            const auto& key = actions_[i].display;
-            if (!key.empty()) res += "\n" + key + "  " + kActions[i].description;
+        for (size_t i = 0; i < actions_.size(); ++i) {
+            const auto& binding = actions_[i];
+            if (binding.display.empty()) continue;
+            res += "\n" + binding.display + "  ";
+            res += binding.entry ? "预选 " + playback.entry(*binding.entry).name : kActions[i].description;
         }
         res += "\n速度控制  ";
         for (size_t i = 0; i < cmd_vel_.size(); ++i) {
@@ -193,16 +202,19 @@ private:
     struct Binding {
         std::vector<InputRef> inputs;
         std::string display;
+        std::optional<size_t> entry;
         bool active = false;
+        bool triggered = false;
     };
 
-    void reset_defaults() {
+    void reset_defaults(size_t action_count) {
         cmd_vel_ = {{
             {find_index(kAxes, "RY")},
             {find_index(kAxes, "RX")},
             {find_index(kAxes, "LT"), find_index(kAxes, "RT")},
         }};
-        for (size_t i = 0; i < kActionCount; ++i) actions_[i] = parse_binding(kActions[i].binding);
+        actions_.resize(action_count);
+        for (size_t i = 0; i < action_count; ++i) actions_[i] = parse_binding(kActions[i].binding);
     }
 
     template <size_t N>
@@ -311,6 +323,5 @@ private:
     }
 
     std::array<CmdAxis, 3> cmd_vel_{};
-    std::array<Binding, kActionCount> actions_{};
-    size_t action_count_ = kActionCount;
+    std::vector<Binding> actions_;
 };

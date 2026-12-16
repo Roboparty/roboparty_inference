@@ -175,6 +175,8 @@ class InferenceNode : public rclcpp::Node {
     const char* start_joint_reset();
     PolicyRuntime& active_policy();
     void apply_policy_settings();
+    void select_entry(size_t index);
+    bool request_switch(SwitchRequestType type);
     void set_pending_switch(SwitchRequest request) {
         std::lock_guard<std::mutex> lock(pending_switch_mutex_);
         pending_switch_ = request;

@@ -59,10 +59,10 @@ InferenceNode::InferenceNode() : Node("inference_node") {
         setup_policy(static_cast<int>(i), motion_dir, latent_dir, live_topic);
     }
 
-    joy_mapper_.load_file(joy_config, playback_.size());
+    joy_mapper_.load_file(joy_config, playback_);
     rcl_interfaces::msg::ParameterDescriptor descriptor;
     descriptor.read_only = true;
-    declare_parameter<std::string>("joy_controls", joy_mapper_.controls(), descriptor, true);
+    declare_parameter<std::string>("joy_controls", joy_mapper_.controls(playback_), descriptor, true);
 
     robot_ = std::make_unique<RobotInterface>(robot_config, dt_);
     if (robot_->joint_count() != static_cast<size_t>(joint_num_)) {
@@ -110,7 +110,7 @@ void InferenceNode::setup_policy(int index, const std::string& motion_dir, const
         constexpr int arm_joints = 10;
         if (joint_num_ < arm_joints) throw std::runtime_error("interrupt requires at least 10 joints");
         interrupt_q_.resize(arm_joints);
-        playback_.add({"interrupt", index, nullptr, nullptr, true});
+        playback_.add({spec.name + "/interrupt", index, nullptr, nullptr, true});
     }
     if (policy.reference_generator && !spec.live_reference_topic.empty()) {
         if (!live_topic.empty() && live_topic != spec.live_reference_topic) {
@@ -118,7 +118,7 @@ void InferenceNode::setup_policy(int index, const std::string& motion_dir, const
                                      live_topic + "' vs '" + spec.live_reference_topic + "'");
         }
         live_topic = spec.live_reference_topic;
-        playback_.add({"live", index, nullptr, nullptr, false, true});
+        playback_.add({spec.name + "/live", index, nullptr, nullptr, false, true});
     }
     if (inputs.motion) {
         if (spec.motions.empty() && !policy.reference_generator) {
@@ -129,7 +129,7 @@ void InferenceNode::setup_policy(int index, const std::string& motion_dir, const
             if (motion->get_num_joints() != static_cast<size_t>(joint_num_)) {
                 throw std::runtime_error("Motion " + file + " needs joint_num joints");
             }
-            playback_.add({motion->get_name(), index, std::move(motion), nullptr});
+            playback_.add({spec.name + "/motion/" + motion->get_name(), index, std::move(motion), nullptr});
         }
     }
     if (inputs.latent_dim) {
@@ -140,7 +140,8 @@ void InferenceNode::setup_policy(int index, const std::string& motion_dir, const
             if (latent->get_dim() != static_cast<size_t>(inputs.latent_dim)) {
                 throw std::runtime_error(layout_name + " latent dimension mismatch for " + file);
             }
-            playback_.add({std::filesystem::path(file).stem().string(), index, nullptr, std::move(latent)});
+            const auto name = spec.name + "/latent/" + std::filesystem::path(file).stem().string();
+            playback_.add({name, index, nullptr, std::move(latent)});
         }
     }
     if (index > 0 && playback_.size() == first_entry) {

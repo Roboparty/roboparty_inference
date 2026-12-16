@@ -1,20 +1,15 @@
+// SPDX-License-Identifier: GPL-3.0
+// Copyright (C) 2025-2026 Luo1imasi
+
 #pragma once
 
+#include <atomic>
+#include <memory>
+#include <mutex>
+#include <stdexcept>
 #include <string>
 #include <vector>
-#include <mutex>
-#include <atomic>
-#include <condition_variable>
-#include <algorithm>
-#include <memory>
 #include <Eigen/Geometry>
-#include <cmath>
-#include <chrono>
-#include <filesystem>
-#include <iostream>
-#include <queue>
-#include <sstream>
-#include <yaml-cpp/yaml.h>
 #include "utils/close_chain_mapping.hpp"
 #include "utils/thread_pool.hpp"
 #include "motor_driver.hpp"
@@ -27,25 +22,7 @@ class RobotInterface {
         if (is_init_.load()) {
             deinit_motors();
         }
-        motors_.clear();
-        imu_.reset();
     }
-    struct IMUCfg{
-        int imu_id_, baudrate_;
-        std::string imu_type_, imu_interface_type_, imu_interface_;
-    };
-    struct MotorsCfg{
-        int master_id_offset_;
-        std::vector<std::string> motor_type_;
-        std::vector<std::string> motor_interface_type_;
-        std::vector<std::string> motor_interface_;
-        std::vector<long int> motor_id_, motor_model_, motor_num_;
-        std::vector<double> motor_zero_offset_;
-    };
-    struct RobotCfg{
-        std::vector<long int> close_chain_motor_idx_, motor_sign_, urdf2motor_;
-        std::vector<double> extrinsic_R_;
-    };
 
     void apply_action(const std::vector<float>& p,
                       const std::vector<float>& v,
@@ -58,8 +35,23 @@ class RobotInterface {
                       const std::vector<float>& kp, const std::vector<float>& kd);
     void set_zeros();
     void clear_errors();
+    struct JointState {
+        std::vector<float> position, velocity, effort;
+    };
+    struct ImuState {
+        std::vector<float> quat{0.f, 0.f, 0.f, 0.f};
+        std::vector<float> ang_vel{0.f, 0.f, 0.f};
+    };
     void read_joints();
-    void read_imu();
+    size_t joint_count() const { return joint_q_.size(); }
+    void copy_joints(JointState& out) {
+        std::lock_guard<std::mutex> lock(joint_mutex_);
+        out.position = joint_q_;
+        out.velocity = joint_vel_;
+        out.effort = joint_tau_;
+    }
+    void sample_imu(ImuState& out);
+    void read_imu() { sample_imu(imu_state_); }
     void refresh_joints();
     std::vector<float> get_joint_q() {
         if (!is_init_.load()) {
@@ -87,34 +79,31 @@ class RobotInterface {
             throw std::runtime_error("IMU is not initialized");
         }
         std::unique_lock<std::mutex> lock(imu_mutex_);
-        return quat_buf_;
+        return imu_state_.quat;
     }
     std::vector<float> get_ang_vel() {
         if (!imu_) {
             throw std::runtime_error("IMU is not initialized");
         }
         std::unique_lock<std::mutex> lock(imu_mutex_);
-        return ang_vel_buf_;
+        return imu_state_.ang_vel;
     }
 
     std::atomic<bool> is_init_{false};
     std::atomic<bool> reset_completed_{false};
 
    private:
-    std::shared_ptr<IMUCfg> imu_cfg_;
-    std::shared_ptr<MotorsCfg> motors_cfg_;
-    std::shared_ptr<RobotCfg> robot_cfg_;
+    std::vector<int> motor_id_, motor_sign_, close_chain_motor_idx_;
+    std::vector<int> canfd_slot_;  // Per motor, -1 for buses using individual commands.
     // A motor is offline only after 100 ms without a feedback frame.
     int offline_threshold_cycles_ = 100;
     std::shared_ptr<IMUDriver> imu_;
     std::shared_ptr<Decouple> ankle_decouple_;
     Eigen::Matrix3f extrinsic_R_mat_ = Eigen::Matrix3f::Identity();
     Eigen::Quaternionf extrinsic_q_inv_ = Eigen::Quaternionf::Identity();
-    std::vector<float> quat_buf_{0.f, 0.f, 0.f, 0.f};
-    std::vector<float> ang_vel_buf_{0.f, 0.f, 0.f};
+    ImuState imu_state_;
     std::vector<std::shared_ptr<MotorDriver>> motors_;
     std::unique_ptr<ThreadPool> thread_pool_;
-    std::vector<float> last_ankle_joint_target_;
     std::vector<size_t> motor_bus_offsets_;
 
     std::mutex reset_mutex_, lifecycle_mutex_, command_mutex_, motors_mutex_, joint_mutex_, imu_mutex_;
@@ -127,8 +116,6 @@ class RobotInterface {
     // so the 2*pi turn per motor is resolved once by refresh_joints_impl() after each enable.
     std::vector<float> joint_turn_;
 
-    void setup_motors();
-    void setup_imu();
     void refresh_joints_impl();
 
     template <typename F>
@@ -142,6 +129,7 @@ class RobotInterface {
                 }
             });
     }
+    void read_motor_feedback_locked();
     void throw_if_motors_offline() const;
     void motors_mit_cmd();
     void forward_close_chain();

@@ -18,6 +18,7 @@ NAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 def launch_setup(context, *args, **kwargs):
     robot = LaunchConfiguration("robot").perform(context)
     policy = LaunchConfiguration("policy").perform(context)
+    joy = LaunchConfiguration("joy").perform(context)
     if not NAME_PATTERN.fullmatch(robot):
         raise ValueError(f"Invalid robot name: {robot}")
     if not NAME_PATTERN.fullmatch(policy):
@@ -25,18 +26,25 @@ def launch_setup(context, *args, **kwargs):
 
     policy_file = policy if policy.endswith(".yaml") else f"{policy}.yaml"
 
-    robot_dir = os.path.join(
-        get_package_share_directory("roboparty_inference"),
-        "robots",
-        robot,
-    )
+    pkg_share = get_package_share_directory("roboparty_inference")
+    robot_dir = os.path.join(pkg_share, "robots", robot)
     robot_config = os.path.join(robot_dir, "robot.yaml")
     policy_config = os.path.join(robot_dir, "configs", policy_file)
+
+    if os.path.isabs(joy):
+        joy_config = joy
+    else:
+        if not NAME_PATTERN.fullmatch(joy):
+            raise ValueError(f"Invalid joy config name: {joy}")
+        joy_file = joy if joy.endswith(".yaml") else f"{joy}.yaml"
+        joy_config = os.path.join(pkg_share, "configs", "joy", joy_file)
 
     if not os.path.isfile(robot_config):
         raise FileNotFoundError(f"Robot config not found: {robot_config}")
     if not os.path.isfile(policy_config):
         raise FileNotFoundError(f"Inference config not found: {policy_config}")
+    if not os.path.isfile(joy_config):
+        raise FileNotFoundError(f"Joy config not found: {joy_config}")
 
     mode = os.environ.get("ROBOT_CONTROL_ISOLATION", "isolated")
     if mode not in ("affinity", "isolated"):
@@ -69,10 +77,10 @@ def launch_setup(context, *args, **kwargs):
             executable="inference_node",
             name="inference_node",
             parameters=[
-                policy_config,
                 Parameter("robot_name", robot, value_type=str),
-                Parameter("policy_name", policy, value_type=str),
                 Parameter("robot_config", robot_config, value_type=str),
+                Parameter("policy_config", policy_config, value_type=str),
+                Parameter("joy_config", joy_config, value_type=str),
                 Parameter("model_dir", os.path.join(robot_dir, "models"), value_type=str),
                 Parameter("motion_dir", os.path.join(robot_dir, "motions"), value_type=str),
                 Parameter("latent_dir", os.path.join(robot_dir, "latents"), value_type=str),
@@ -90,6 +98,7 @@ def generate_launch_description():
         [
             DeclareLaunchArgument("robot", default_value="rpo"),
             DeclareLaunchArgument("policy", default_value="default"),
+            DeclareLaunchArgument("joy", default_value="xbox_xinput"),
             OpaqueFunction(function=launch_setup),
         ]
     )

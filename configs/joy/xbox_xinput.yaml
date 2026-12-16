@@ -1,0 +1,19 @@
+# XInput gamepad keybindings for sensor_msgs/msg/Joy.
+# Override with: ros2 launch roboparty_inference inference.launch.py joy:=<name or path>
+# Available XInput buttons: A, B, X, Y, LB, RB, BACK, START, HOME, L_STICK, R_STICK
+# Available XInput axes: LX, LY, LT, RX, RY, RT, DPAD_X, DPAD_Y (use +/- in actions, or chords like LB+A)
+
+cmd_vel:
+  vx:   { axis: RY, scale: 1.0, deadzone: 0.0 }
+  vy:   { axis: RX, scale: 1.0, deadzone: 0.0 }
+  vyaw: { positive: LT, negative: RT, scale: 1.0, deadzone: 0.0 }
+
+actions:
+  toggle_motors: X
+  reset_joints: A
+  toggle_inference: B
+  toggle_joy_control: Y
+  play: LB
+  return: RB
+  select_prev: DPAD_X+
+  select_next: DPAD_X-

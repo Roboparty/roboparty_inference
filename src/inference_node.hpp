@@ -61,6 +61,7 @@ struct ObsChannel {
     size_t head = 0;
     size_t valid_count = 0;
 
+    const float* latest() const { return frames[head].data(); }
     void clear() {
         head = 0;
         valid_count = 0;
@@ -85,6 +86,7 @@ class InferenceNode : public rclcpp::Node {
     struct PolicyRuntime {
         PolicySpec spec;
         std::vector<size_t> scoped_obs_channels;
+        std::vector<size_t> proprio_channels;
         std::vector<ObsIndex> obs_indices;
         int obs_dim = 0;
         ModelContext ctx;
@@ -109,6 +111,7 @@ class InferenceNode : public rclcpp::Node {
     float policy_dt_ = 0.0f;
     Playback playback_;  // Changing the active entry also takes interrupt_mutex_.
     LiveReference live_reference_;
+    std::optional<Eigen::Quaternionf> reference_yaw_offset_;
     size_t selected_entry_idx_ = 0;
     JoyMapper joy_mapper_;
     int perception_obs_num_ = 0, joint_num_ = 23;
@@ -211,6 +214,9 @@ class InferenceNode : public rclcpp::Node {
     void get_perception_obs(std::vector<float>& segment);
     void get_joint_reference_obs(std::vector<float>& segment);
     void get_reference_window_obs(std::vector<float>& segment);
+    void get_proprio_obs(std::vector<float>& segment);
+    void get_aligned_quat_obs(std::vector<float>& segment);
+    void get_pose_window_obs(std::vector<float>& segment);
     void get_root_quat_obs(std::vector<float>& segment);
     void get_latent_obs(std::vector<float>& segment);
 

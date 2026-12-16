@@ -21,7 +21,7 @@ MotionPose interpolate_pose(const MotionPose& from, const MotionPose& to, float 
 // Joint states need velocities. Pose references need a root pose instead.
 class MotionLoader {
 public:
-    enum class Format { JointState, Reference };
+    enum class Format { JointState, Reference, PoseWindow };
     explicit MotionLoader(const std::string& motion_file, Format format);
 
     const std::string& get_name() const { return name_; }

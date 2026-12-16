@@ -19,6 +19,31 @@ float quat_to_yaw(const Eigen::Quaternionf& quat) {
 }
 }  // namespace
 
+Eigen::Quaternionf reference_yaw_offset(const Eigen::Quaternionf& reference, const Eigen::Quaternionf& robot) {
+    const auto heading = [](const Eigen::Quaternionf& q) {
+        Eigen::Vector3f axis = q * Eigen::Vector3f::UnitX();
+        if (axis.head<2>().norm() <= 0.1f) {
+            axis = (axis.z() < 0.0f ? 1.0f : -1.0f) * (q * Eigen::Vector3f::UnitZ());
+        }
+        return yaw_to_quat(std::atan2(axis.y(), axis.x()));
+    };
+    return heading(reference) * heading(robot).conjugate();
+}
+
+void write_pose_window(const MotionLoader& motion, size_t frame, std::vector<float>& out, bool playing) {
+    // All joint frames first, then world xyz + wxyz. The two endpoints support central differences.
+    const size_t joints = motion.get_num_joints();
+    const size_t frames = out.size() / (joints + 7);
+    float* root = out.data() + frames * joints;
+    for (size_t i = 0; i < frames; ++i, root += 7) {
+        const auto& pose = motion.pose(playing ? std::min(frame + i, motion.get_num_frames() - 1) : 0);
+        std::copy(pose.joint_pos.begin(), pose.joint_pos.end(), out.begin() + i * joints);
+        std::copy_n(pose.root_pos.data(), 3, root);
+        root[3] = pose.root_quat.w();
+        std::copy_n(pose.root_quat.vec().data(), 3, root + 4);
+    }
+}
+
 ReferenceGenerator::ReferenceGenerator(std::vector<int> reference_steps, float policy_dt, float stand_height,
                                        std::vector<float> stand_joint_pos, int transition_steps, double live_timeout)
     : reference_steps_(std::move(reference_steps)), policy_dt_(policy_dt), stand_height_(stand_height),

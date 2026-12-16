@@ -117,6 +117,17 @@ MotionLoader::MotionLoader(const std::string& motion_file, Format format)
             }
             read_root_poses(npz, poses_, !root);
         }
+
+        // Window frames use the exporter's fixed sampling interval.
+        constexpr float window_fps = 50.0f;
+        if (format == Format::PoseWindow && fps_ != window_fps) {
+            const size_t count = static_cast<size_t>((frames - 1) * static_cast<double>(window_fps) / fps_) + 1;
+            std::vector<MotionPose> samples;
+            samples.reserve(count);
+            for (size_t i = 0; i < count; ++i) samples.push_back(get_pose(i * (1.0f / window_fps)));
+            poses_ = std::move(samples);
+            fps_ = window_fps;
+        }
     } catch (const std::exception& e) {
         throw std::runtime_error("Failed to load motion file " + motion_file + ": " + e.what());
     }

@@ -13,6 +13,10 @@
 #include <string>
 #include <vector>
 
+// Joint positions and root poses, in the motion world frame. An idle player holds frame zero.
+void write_pose_window(const MotionLoader& motion, size_t frame, std::vector<float>& out, bool playing = true);
+Eigen::Quaternionf reference_yaw_offset(const Eigen::Quaternionf& reference, const Eigen::Quaternionf& robot);
+
 // One topic feeds all policies. Each generator applies its own timeout.
 struct LiveReference {
     mutable std::mutex mutex;

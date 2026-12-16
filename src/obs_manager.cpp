@@ -152,6 +152,7 @@ InferenceNode::PlaybackInputs InferenceNode::build_obs_plan(PolicyRuntime& polic
     const size_t joints = joint_num_;
     using Format = MotionLoader::Format;
     const size_t window = spec.reference_steps.size() * (12 + joints);
+    constexpr std::string_view proprio = "partymimic_proprio";
     const ObsSource sources[] = {
         {"ang_vel", 3, &InferenceNode::get_ang_vel_obs, project_ang_vel},
         {"gravity_b", 3, &InferenceNode::get_gravity_b_obs, project_gravity_b},
@@ -166,6 +167,9 @@ InferenceNode::PlaybackInputs InferenceNode::build_obs_plan(PolicyRuntime& polic
         {"latent", 0, &InferenceNode::get_latent_obs, nullptr, true},
         {"motion_beyondmimic", 2 * joints, &InferenceNode::get_joint_reference_obs, nullptr, true, Format::JointState},
         {"motion_mimiclite", window, &InferenceNode::get_reference_window_obs, nullptr, true, Format::Reference},
+        {proprio, 3 * joints + 6, &InferenceNode::get_proprio_obs, nullptr, true},
+        {"partymimic_quat", 8, &InferenceNode::get_aligned_quat_obs, nullptr, true, Format::PoseWindow},
+        {"motion_partymimic", 0, &InferenceNode::get_pose_window_obs, nullptr, true, Format::PoseWindow},
     };
 
     PlaybackInputs inputs;
@@ -183,6 +187,9 @@ InferenceNode::PlaybackInputs InferenceNode::build_obs_plan(PolicyRuntime& polic
                 throw std::runtime_error(layout_name + " requires incompatible motion formats");
             }
             inputs.motion = source.motion;
+        }
+        if (source.motion == Format::PoseWindow && !it->dim && dim % (joints + 7)) {
+            throw std::runtime_error(layout_name + " must contain whole reference poses");
         }
         const auto channel = register_obs_channel(source, capacity);
         auto& scoped = policy.scoped_obs_channels;
@@ -211,6 +218,12 @@ InferenceNode::PlaybackInputs InferenceNode::build_obs_plan(PolicyRuntime& polic
             int& dim = name == "latent" ? inputs.latent_dim : perception_obs_num_;
             if (dim && dim != field.size) throw std::runtime_error(layout_name + " inconsistent size for " + name);
             dim = field.size;
+        }
+        if (name == proprio && policy.proprio_channels.empty()) {
+            // Sample the components first. Only the packed frame needs a playback-local history.
+            for (const auto* part : {"dof_pos", "dof_vel", "ang_vel", "gravity_b", "prev_action"}) {
+                policy.proprio_channels.push_back(bind_source(part, 1));
+            }
         }
         const auto& taps = field.taps;
         const int max_tap = taps.empty() ? spec.frame_stack - 1 : *std::max_element(taps.begin(), taps.end());
@@ -295,6 +308,7 @@ void InferenceNode::gather_obs_history(const PolicyRuntime& policy,
 }
 
 void InferenceNode::clear_obs_history(bool policy_scoped_only) {
+    reference_yaw_offset_.reset();
     // The first previous action must not come from model warm-up or a previous playback.
     auto& previous_action = active_policy().ctx.output_buffer;
     std::fill(previous_action.begin(), previous_action.end(), 0.0f);
@@ -320,6 +334,32 @@ void InferenceNode::get_ang_vel_obs(std::vector<float>& segment) {
 void InferenceNode::get_reference_window_obs(std::vector<float>& segment) {
     const auto source = active_policy().reference_generator->step(imu_.quat, playback_, live_reference_, segment);
     if (!source.empty()) RCLCPP_INFO(get_logger(), "Reference source: %s", source.c_str());
+}
+
+void InferenceNode::get_proprio_obs(std::vector<float>& segment) {
+    const auto& policy = active_policy();
+    float* out = segment.data();
+    for (const auto index : policy.proprio_channels) {
+        const auto& part = obs_channels_[index];
+        part.source.write(policy.spec, part.latest(), out);
+        out += part.source.dim;
+    }
+}
+
+void InferenceNode::get_aligned_quat_obs(std::vector<float>& segment) {
+    const auto& motion = *active_policy().motion_loader;
+    const auto& ref = motion.pose(playback_.frame(motion.get_fps(), motion.get_num_frames())).root_quat;
+    const auto& quat = imu_.quat;
+    const Eigen::Quaternionf robot(quat[0], quat[1], quat[2], quat[3]);
+    if (!reference_yaw_offset_) reference_yaw_offset_ = reference_yaw_offset(ref, robot);
+    const Eigen::Quaternionf aligned = *reference_yaw_offset_ * robot;
+    segment = {aligned.w(), aligned.x(), aligned.y(), aligned.z(), ref.w(), ref.x(), ref.y(), ref.z()};
+}
+
+void InferenceNode::get_pose_window_obs(std::vector<float>& segment) {
+    const auto& motion = *active_policy().motion_loader;
+    const auto frame = playback_.frame(motion.get_fps(), motion.get_num_frames());
+    write_pose_window(motion, frame, segment, playback_.active() != nullptr);
 }
 
 void InferenceNode::get_root_quat_obs(std::vector<float>& segment) {

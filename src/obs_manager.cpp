@@ -150,6 +150,8 @@ std::vector<ObsField> parse_obs_layout(const std::string& layout_spec, const std
 InferenceNode::PlaybackInputs InferenceNode::build_obs_plan(PolicyRuntime& policy, const std::string& layout_name) {
     const auto& spec = policy.spec;
     const size_t joints = joint_num_;
+    using Format = MotionLoader::Format;
+    const size_t window = spec.reference_steps.size() * (12 + joints);
     const ObsSource sources[] = {
         {"ang_vel", 3, &InferenceNode::get_ang_vel_obs, project_ang_vel},
         {"gravity_b", 3, &InferenceNode::get_gravity_b_obs, project_gravity_b},
@@ -157,10 +159,13 @@ InferenceNode::PlaybackInputs InferenceNode::build_obs_plan(PolicyRuntime& polic
         {"dof_pos", joints, &InferenceNode::get_dof_pos_obs, project_dof_pos},
         {"dof_vel", joints, &InferenceNode::get_dof_vel_obs, project_dof_vel},
         {"last_action", joints, &InferenceNode::get_policy_target_q_obs, project_last_action},
+        {"prev_action", joints, &InferenceNode::get_raw_action_obs, nullptr, true},
+        {"root_quat", 4, &InferenceNode::get_root_quat_obs},
         {"interrupt", 1, &InferenceNode::get_interrupt_obs},
         {"perception", 0, &InferenceNode::get_perception_obs},
         {"latent", 0, &InferenceNode::get_latent_obs, nullptr, true},
-        {"motion_beyondmimic", 2 * joints, &InferenceNode::get_joint_reference_obs, nullptr, true, true},
+        {"motion_beyondmimic", 2 * joints, &InferenceNode::get_joint_reference_obs, nullptr, true, Format::JointState},
+        {"motion_mimiclite", window, &InferenceNode::get_reference_window_obs, nullptr, true, Format::Reference},
     };
 
     PlaybackInputs inputs;
@@ -173,7 +178,12 @@ InferenceNode::PlaybackInputs InferenceNode::build_obs_plan(PolicyRuntime& polic
         if (dim && dim != source.dim) {
             throw std::runtime_error(layout_name + " '" + std::string(name) + "' size must be " + std::to_string(source.dim));
         }
-        inputs.motion |= source.motion;
+        if (source.motion) {
+            if (inputs.motion && inputs.motion != source.motion) {
+                throw std::runtime_error(layout_name + " requires incompatible motion formats");
+            }
+            inputs.motion = source.motion;
+        }
         const auto channel = register_obs_channel(source, capacity);
         auto& scoped = policy.scoped_obs_channels;
         if (source.policy_scoped && std::find(scoped.begin(), scoped.end(), channel) == scoped.end()) {
@@ -216,6 +226,18 @@ InferenceNode::PlaybackInputs InferenceNode::build_obs_plan(PolicyRuntime& polic
         } else {
             for (int lag : taps) append(channel, field.size, lag);
         }
+    }
+
+    if (inputs.motion == Format::Reference) {
+        if (spec.reference_steps.empty() || !spec.stand_height) {
+            throw std::runtime_error(layout_name + " requires reference_steps and stand_height");
+        }
+        std::vector<float> stand;
+        stand.reserve(joints);
+        for (auto j : spec.usd2urdf) stand.push_back(static_cast<float>(spec.joint_default_angle[j]));
+        policy.reference_generator = std::make_unique<ReferenceGenerator>(
+            spec.reference_steps, policy_dt_, *spec.stand_height, std::move(stand),
+            spec.transition_steps, spec.live_reference_timeout);
     }
 
     if (frame_major) {
@@ -273,6 +295,9 @@ void InferenceNode::gather_obs_history(const PolicyRuntime& policy,
 }
 
 void InferenceNode::clear_obs_history(bool policy_scoped_only) {
+    // The first previous action must not come from model warm-up or a previous playback.
+    auto& previous_action = active_policy().ctx.output_buffer;
+    std::fill(previous_action.begin(), previous_action.end(), 0.0f);
     if (!policy_scoped_only) {
         for (size_t index : shared_obs_channels_) obs_channels_[index].clear();
     }
@@ -282,7 +307,7 @@ void InferenceNode::clear_obs_history(bool policy_scoped_only) {
 void InferenceNode::get_joint_reference_obs(std::vector<float>& segment) {
     const auto& motion = *active_policy().motion_loader;
     const size_t frame = playback_.frame(motion.get_fps(), motion.get_num_frames());
-    const auto& pos = motion.get_pos(frame);
+    const auto& pos = motion.pose(frame).joint_pos;
     const auto& vel = motion.get_vel(frame);
     std::copy(pos.begin(), pos.end(), segment.begin());
     std::copy(vel.begin(), vel.end(), segment.begin() + pos.size());
@@ -290,6 +315,15 @@ void InferenceNode::get_joint_reference_obs(std::vector<float>& segment) {
 
 void InferenceNode::get_ang_vel_obs(std::vector<float>& segment) {
     segment = imu_.ang_vel;
+}
+
+void InferenceNode::get_reference_window_obs(std::vector<float>& segment) {
+    const auto source = active_policy().reference_generator->step(imu_.quat, playback_, live_reference_, segment);
+    if (!source.empty()) RCLCPP_INFO(get_logger(), "Reference source: %s", source.c_str());
+}
+
+void InferenceNode::get_root_quat_obs(std::vector<float>& segment) {
+    segment = imu_.quat;
 }
 
 void InferenceNode::get_gravity_b_obs(std::vector<float>& segment) {
@@ -311,6 +345,10 @@ void InferenceNode::get_dof_vel_obs(std::vector<float>& segment) {
 
 void InferenceNode::get_policy_target_q_obs(std::vector<float>& segment) {
     segment = policy_target_q_;
+}
+
+void InferenceNode::get_raw_action_obs(std::vector<float>& segment) {
+    segment = active_policy().ctx.output_buffer;
 }
 
 void InferenceNode::get_interrupt_obs(std::vector<float>& segment) {

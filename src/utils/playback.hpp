@@ -24,6 +24,7 @@ public:
         std::shared_ptr<const MotionLoader> motion;
         std::shared_ptr<const LatentLoader> latent;
         bool interrupt = false;
+        bool live = false;
     };
 
     void add(Entry entry) { entries_.push_back(std::move(entry)); }
@@ -41,17 +42,21 @@ public:
     void start(size_t index) {
         active_ = index;
         time_ = 0;
+        ++generation_;
     }
     void stop() { active_ = inactive; time_ = 0; }
     void advance(float dt) { if (active()) time_ += dt; }
+    float time() const { return static_cast<float>(time_); }
     size_t frame(float fps, size_t frames) const {
         if (time_ <= 0.0) return 0;
         return std::min(static_cast<size_t>(std::lround(time_ * fps)), frames - 1);
     }
+    std::uint64_t generation() const { return generation_; }
 
 private:
     std::vector<Entry> entries_;
     static constexpr size_t inactive = SIZE_MAX;
     size_t active_ = inactive;
     double time_ = 0;
+    std::uint64_t generation_ = 0;
 };

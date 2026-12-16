@@ -51,6 +51,12 @@ struct PolicySpec {
     float gamma = 0.8f;
     int window_size = 1;
     bool use_depth = false;
+
+    std::vector<int> reference_steps;
+    std::optional<float> stand_height;
+    int transition_steps = 100;
+    std::string live_reference_topic = "/tracking/current_reference";
+    double live_reference_timeout = 1.0;
 };
 
 // Only transitions between different policies use this graph.
@@ -116,6 +122,8 @@ inline bool is_known_policy_key(std::string_view key) {
         "usd2urdf", "clip_cmd", "joint_default_angle", "joint_limits",
         "kp", "kd", "gravity_z_upper",
         "gamma", "window_size", "use_depth", "perception_obs_topic",
+        "reference_steps", "stand_height", "transition_steps",
+        "live_reference_topic", "live_reference_timeout",
     };
     return kKeys.count(key) > 0;
 }
@@ -277,6 +285,11 @@ inline void append_policy(PolicyConfig& out, const YAML::Node& params,
         }
         out.perception_obs_topic = std::move(topic);
     }
+    read("reference_steps", spec.reference_steps);
+    spec.stand_height = read_value<float>(params, "stand_height", ctx);
+    read("transition_steps", spec.transition_steps);
+    read("live_reference_topic", spec.live_reference_topic);
+    read("live_reference_timeout", spec.live_reference_timeout);
 }
 
 inline SwitchGraph parse_switch_transitions(const std::vector<std::string>& rules,

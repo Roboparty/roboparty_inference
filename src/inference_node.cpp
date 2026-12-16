@@ -52,10 +52,11 @@ InferenceNode::InferenceNode() : Node("inference_node") {
     policy_transition_duration_ = config.transition_duration;
     switch_graph_ = std::move(config.switch_graph);
 
+    std::string live_topic;
     policies_.resize(config.policies.size());
     for (size_t i = 0; i < policies_.size(); ++i) {
         policies_[i].spec = std::move(config.policies[i]);
-        setup_policy(static_cast<int>(i), motion_dir, latent_dir);
+        setup_policy(static_cast<int>(i), motion_dir, latent_dir, live_topic);
     }
 
     joy_mapper_.load_file(joy_config, playback_.size());
@@ -76,7 +77,7 @@ InferenceNode::InferenceNode() : Node("inference_node") {
     }
     initialize_runtime_state();
     reset_runtime_state();
-    setup_topics(config.perception_obs_topic.value_or("elevation_data"));
+    setup_topics(config.perception_obs_topic.value_or("elevation_data"), live_topic);
     setup_services();
     RCLCPP_INFO(get_logger(), "Robot %s, config %s, initial policy %s, %zu entries",
                 robot_name.c_str(), policy_config.c_str(), policies_.front().spec.name.c_str(), playback_.size());
@@ -98,7 +99,8 @@ InferenceNode::~InferenceNode() {
     if (control_thread_.joinable()) control_thread_.join();
 }
 
-void InferenceNode::setup_policy(int index, const std::string& motion_dir, const std::string& latent_dir) {
+void InferenceNode::setup_policy(int index, const std::string& motion_dir, const std::string& latent_dir,
+                                 std::string& live_topic) {
     auto& policy = policies_[index];
     const auto& spec = policy.spec;
     const std::string layout_name = "obs_layout (" + spec.name + ")";
@@ -110,12 +112,20 @@ void InferenceNode::setup_policy(int index, const std::string& motion_dir, const
         interrupt_q_.resize(arm_joints);
         playback_.add({"interrupt", index, nullptr, nullptr, true});
     }
+    if (policy.reference_generator && !spec.live_reference_topic.empty()) {
+        if (!live_topic.empty() && live_topic != spec.live_reference_topic) {
+            throw std::runtime_error("Conflicting live_reference_topic across policies: '" +
+                                     live_topic + "' vs '" + spec.live_reference_topic + "'");
+        }
+        live_topic = spec.live_reference_topic;
+        playback_.add({"live", index, nullptr, nullptr, false, true});
+    }
     if (inputs.motion) {
-        if (spec.motions.empty()) {
+        if (spec.motions.empty() && !policy.reference_generator) {
             throw std::runtime_error(layout_name + " requires at least one motion");
         }
         for (const auto& file : spec.motions) {
-            auto motion = std::make_shared<const MotionLoader>(asset_path(motion_dir, file));
+            auto motion = std::make_shared<const MotionLoader>(asset_path(motion_dir, file), *inputs.motion);
             if (motion->get_num_joints() != static_cast<size_t>(joint_num_)) {
                 throw std::runtime_error("Motion " + file + " needs joint_num joints");
             }
@@ -223,6 +233,8 @@ void InferenceNode::reset_runtime_state() {
             policy_target_q_[i] = q0;
         }
     }
+    // Other policies reset their reference when activated.
+    if (auto& generator = active_policy().reference_generator) generator->reset();
     clear_obs_history();
     selected_entry_idx_ = 0;
     // Back to each policy's first motion and latent: earlier entries are applied last.
@@ -238,7 +250,9 @@ const char* InferenceNode::start_inference() {
     if (reset_thread_running_ || !robot_->reset_completed_) {
         throw std::runtime_error("Complete motor reset before starting inference");
     }
+    // The robot may have turned while paused. Realign on the next reference step.
     std::lock_guard<std::mutex> lock(mode_mutex_);
+    if (auto& generator = active_policy().reference_generator) generator->realign();
     is_running_.store(true);
     return "Inference started";
 }
@@ -310,6 +324,9 @@ void InferenceNode::process_switch() {
 void InferenceNode::apply_policy_settings() {
     const auto& policy = active_policy();
     const PolicySpec& spec = policy.spec;
+    if (policy.reference_generator) {
+        policy.reference_generator->reset();
+    }
     if (spec.use_depth) {
         request_depth_history_reset();
     }

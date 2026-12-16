@@ -6,9 +6,13 @@
 #include <functional>
 #include <limits>
 
-void InferenceNode::setup_topics(const std::string& perception_topic) {
+void InferenceNode::setup_topics(const std::string& perception_topic, const std::string& live_topic) {
     using std::placeholders::_1;
     const auto qos = rclcpp::QoS(rclcpp::KeepLast(1)).best_effort().durability_volatile();
+    if (!live_topic.empty()) {
+        live_reference_subscription_ = create_subscription<std_msgs::msg::Float32MultiArray>(
+            live_topic, qos, std::bind(&InferenceNode::subs_live_reference_callback, this, _1));
+    }
     joy_subscription_ = create_subscription<sensor_msgs::msg::Joy>(
         "/joy", qos, std::bind(&InferenceNode::subs_joy_callback, this, _1));
     cmd_subscription_ = create_subscription<geometry_msgs::msg::Twist>(
@@ -74,6 +78,26 @@ void InferenceNode::subs_joy_callback(const std::shared_ptr<sensor_msgs::msg::Jo
     } else {
         set_pending_switch({SwitchRequestType::Play, selected_entry_idx_});
     }
+}
+
+// [root xyz, root quat wxyz, joints in policy order], root pose in the publisher's world.
+void InferenceNode::subs_live_reference_callback(const std::shared_ptr<std_msgs::msg::Float32MultiArray> msg) {
+    const auto& data = msg->data;
+    const size_t size = static_cast<size_t>(joint_num_) + 7;
+    if (data.size() != size ||
+        !std::all_of(data.begin(), data.end(), [](float value) { return std::isfinite(value); }) ||
+        std::abs(Eigen::Vector4f(data[3], data[4], data[5], data[6]).norm() - 1.0f) > 1e-2f) {
+        RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 1000,
+                             "Rejected live reference: expected %zu finite values with a unit quaternion, got %zu",
+                             size, data.size());
+        return;
+    }
+    std::lock_guard<std::mutex> lock(live_reference_.mutex);
+    auto& pose = live_reference_.pose;
+    pose.root_pos = Eigen::Vector3f(data[0], data[1], data[2]);
+    pose.root_quat = Eigen::Quaternionf(data[3], data[4], data[5], data[6]).normalized();
+    pose.joint_pos.assign(data.begin() + 7, data.end());
+    live_reference_.stamp = std::chrono::steady_clock::now();
 }
 
 void InferenceNode::subs_cmd_callback(const std::shared_ptr<geometry_msgs::msg::Twist> msg) {

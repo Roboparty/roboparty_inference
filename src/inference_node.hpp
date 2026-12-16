@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <array>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <Eigen/Geometry>
 #include <cmath>
@@ -29,6 +30,7 @@
 #include "utils/playback.hpp"
 #include "utils/joy_mapper.hpp"
 #include "utils/policy_config.hpp"
+#include "utils/reference_generator.hpp"
 #include <std_srvs/srv/trigger.hpp>
 #include "robot_interface.hpp"
 
@@ -40,7 +42,7 @@ struct ObsSource {
     void (InferenceNode::*get)(std::vector<float>& segment);
     void (*project)(const PolicySpec&, const float*, float*, size_t) = nullptr;
     bool policy_scoped = false;
-    bool motion = false;
+    std::optional<MotionLoader::Format> motion = std::nullopt;
 
     void write(const PolicySpec& spec, const float* raw, float* out) const {
         if (project) project(spec, raw, out, dim);
@@ -89,13 +91,14 @@ class InferenceNode : public rclcpp::Node {
         // Current motion and latent: the first listed file, or the one LB last switched to.
         std::shared_ptr<const MotionLoader> motion_loader;
         std::shared_ptr<const LatentLoader> latent_loader;
+        std::unique_ptr<ReferenceGenerator> reference_generator;
     };
 
     InferenceNode();
     ~InferenceNode() override;
 
    private:
-    void setup_topics(const std::string& perception_topic);
+    void setup_topics(const std::string& perception_topic, const std::string& live_topic);
     void setup_services();
 
     std::unique_ptr<RobotInterface> robot_;
@@ -105,11 +108,13 @@ class InferenceNode : public rclcpp::Node {
     static constexpr float interrupt_feedback_deadband_ = 0.02f;
     float policy_dt_ = 0.0f;
     Playback playback_;  // Changing the active entry also takes interrupt_mutex_.
+    LiveReference live_reference_;
     size_t selected_entry_idx_ = 0;
     JoyMapper joy_mapper_;
     int perception_obs_num_ = 0, joint_num_ = 23;
     std::unique_ptr<Ort::Env> env_;
 
+    rclcpp::Subscription<std_msgs::msg::Float32MultiArray>::SharedPtr live_reference_subscription_;
     rclcpp::Subscription<sensor_msgs::msg::Joy>::SharedPtr joy_subscription_;
     rclcpp::Subscription<geometry_msgs::msg::Twist>::SharedPtr cmd_subscription_;
     rclcpp::Subscription<std_msgs::msg::Float32MultiArray>::SharedPtr perception_subscription_;
@@ -154,6 +159,7 @@ class InferenceNode : public rclcpp::Node {
     void subs_cmd_callback(const std::shared_ptr<geometry_msgs::msg::Twist> msg);
     void subs_perception_callback(const std::shared_ptr<std_msgs::msg::Float32MultiArray> msg);
     void subs_joint_ref_callback(const std::shared_ptr<sensor_msgs::msg::JointState> msg);
+    void subs_live_reference_callback(const std::shared_ptr<std_msgs::msg::Float32MultiArray> msg);
     void inference(std::chrono::microseconds period);
     void infer_once();
     void control(std::chrono::microseconds period);
@@ -173,11 +179,11 @@ class InferenceNode : public rclcpp::Node {
     void process_switch();
 
     struct PlaybackInputs {
-        bool motion = false;
+        std::optional<MotionLoader::Format> motion;
         bool interrupt = false;
         int latent_dim = 0;
     };
-    void setup_policy(int index, const std::string& motion_dir, const std::string& latent_dir);
+    void setup_policy(int index, const std::string& motion_dir, const std::string& latent_dir, std::string& live_topic);
     PlaybackInputs build_obs_plan(PolicyRuntime& policy, const std::string& layout_name);
     void setup_model(ModelContext& ctx, const std::string& model_path, int input_size);
 
@@ -200,9 +206,12 @@ class InferenceNode : public rclcpp::Node {
     void get_dof_pos_obs(std::vector<float>& segment);
     void get_dof_vel_obs(std::vector<float>& segment);
     void get_policy_target_q_obs(std::vector<float>& segment);
+    void get_raw_action_obs(std::vector<float>& segment);
     void get_interrupt_obs(std::vector<float>& segment);
     void get_perception_obs(std::vector<float>& segment);
     void get_joint_reference_obs(std::vector<float>& segment);
+    void get_reference_window_obs(std::vector<float>& segment);
+    void get_root_quat_obs(std::vector<float>& segment);
     void get_latent_obs(std::vector<float>& segment);
 
     void publish_joint_states(const RobotInterface::JointState& state, sensor_msgs::msg::JointState& msg);

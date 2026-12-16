@@ -3,9 +3,14 @@
 
 #include "robot_interface.hpp"
 
+#include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
-#include <stdexcept>
+#include <cstdint>
+#include <limits>
+#include <thread>
+#include <yaml-cpp/yaml.h>
 
 static constexpr float kTwoPi = 2.0f * static_cast<float>(M_PI);
 
@@ -15,110 +20,119 @@ static float wrap_joint(float position) {
 }
 
 RobotInterface::RobotInterface(const std::string& config_file, double control_dt) {
-    if (control_dt <= 0.0) {
-        throw std::invalid_argument("control_dt must be greater than zero");
+    if (!std::isfinite(control_dt) || control_dt <= 0 || 0.1 / control_dt > std::numeric_limits<int>::max()) {
+        throw std::invalid_argument("Invalid control_dt");
     }
     offline_threshold_cycles_ = std::max(1, static_cast<int>(std::ceil(0.1 / control_dt)));
-    YAML::Node config = YAML::LoadFile(config_file);
-
-    imu_cfg_ = std::make_shared<IMUCfg>();
-    if (config["imu"]) {
-        YAML::Node imu_node = config["imu"];
-        if (imu_node["imu_id"]) imu_cfg_->imu_id_ = imu_node["imu_id"].as<int>();
-        if (imu_node["baudrate"]) imu_cfg_->baudrate_ = imu_node["baudrate"].as<int>();
-        if (imu_node["imu_type"]) imu_cfg_->imu_type_ = imu_node["imu_type"].as<std::string>();
-        if (imu_node["imu_interface_type"]) imu_cfg_->imu_interface_type_ = imu_node["imu_interface_type"].as<std::string>();
-        if (imu_node["imu_interface"]) imu_cfg_->imu_interface_ = imu_node["imu_interface"].as<std::string>();
-        setup_imu();
+    const auto config = YAML::LoadFile(config_file);
+    const auto motors = config["motors"];
+    const auto robot = config["robot"];
+    if (!motors.IsMap() || !robot.IsMap()) {
+        throw std::runtime_error("Expected motors and robot mappings in " + config_file);
     }
 
-    motors_cfg_ = std::make_shared<MotorsCfg>();
-    if (config["motors"]) {
-        YAML::Node motors_node = config["motors"];
-        if (motors_node["motor_zero_offset"]) motors_cfg_->motor_zero_offset_ = motors_node["motor_zero_offset"].as<std::vector<double>>();
-        if (motors_node["master_id_offset"]) motors_cfg_->master_id_offset_ = motors_node["master_id_offset"].as<int>();
-        if (motors_node["motor_type"]) motors_cfg_->motor_type_ = motors_node["motor_type"].as<std::vector<std::string>>();
-        if (motors_node["motor_interface_type"]) motors_cfg_->motor_interface_type_ = motors_node["motor_interface_type"].as<std::vector<std::string>>();
-        if (motors_node["motor_interface"]) motors_cfg_->motor_interface_ = motors_node["motor_interface"].as<std::vector<std::string>>();
-        if (motors_node["motor_id"]) motors_cfg_->motor_id_ = motors_node["motor_id"].as<std::vector<long int>>();
-        if (motors_node["motor_model"]) motors_cfg_->motor_model_ = motors_node["motor_model"].as<std::vector<long int>>();
-        if (motors_node["motor_num"]) motors_cfg_->motor_num_ = motors_node["motor_num"].as<std::vector<long int>>();
-        setup_motors();
-    } else {
-        throw std::runtime_error("Motors configuration not found in " + config_file);
+    motor_id_ = motors["motor_id"].as<std::vector<int>>();
+    const auto interface_types = motors["motor_interface_type"].as<std::vector<std::string>>();
+    const auto interfaces = motors["motor_interface"].as<std::vector<std::string>>();
+    const auto types = motors["motor_type"].as<std::vector<std::string>>();
+    const auto models = motors["motor_model"].as<std::vector<int>>();
+    const auto offsets = motors["motor_zero_offset"].as<std::vector<double>>();
+    const auto motor_num = motors["motor_num"].as<std::vector<int>>();
+    const int master_offset = motors["master_id_offset"] ? motors["master_id_offset"].as<int>() : 0;
+    const size_t count = motor_id_.size();
+    const size_t buses = interfaces.size();
+    if (!count || models.size() != count || offsets.size() != count) {
+        throw std::runtime_error("Expected a motor_id, motor_model and motor_zero_offset for each motor");
     }
-
-    robot_cfg_ = std::make_shared<RobotCfg>();
-    if (config["robot"]) {
-        YAML::Node robot_node = config["robot"];
-        if (robot_node["close_chain_motor_idx"]) robot_cfg_->close_chain_motor_idx_ = robot_node["close_chain_motor_idx"].as<std::vector<long int>>();
-        if (robot_node["motor_sign"]) robot_cfg_->motor_sign_ = robot_node["motor_sign"].as<std::vector<long int>>();
-        if (robot_node["urdf2motor"]) robot_cfg_->urdf2motor_ = robot_node["urdf2motor"].as<std::vector<long int>>();
-        motor2urdf_ = std::vector<int>(motors_cfg_->motor_id_.size(), -1);
-        for (size_t i = 0; i < robot_cfg_->urdf2motor_.size(); ++i) {
-            motor2urdf_[robot_cfg_->urdf2motor_[i]] = i;
+    if (interface_types.size() != buses || types.size() != buses || motor_num.size() != buses) {
+        throw std::runtime_error("Expected motor_interface_type, motor_type and motor_num for each bus");
+    }
+    motor_bus_offsets_.push_back(0);
+    for (int n : motor_num) {
+        if (n <= 0 || static_cast<size_t>(n) > count - motor_bus_offsets_.back()) {
+            throw std::runtime_error("Invalid motor_num for bus");
         }
-        if (robot_node["extrinsic_R"]) {
-            robot_cfg_->extrinsic_R_ = robot_node["extrinsic_R"].as<std::vector<double>>();
-            if (robot_cfg_->extrinsic_R_.size() == 9) {
-                // Row-major: [r00, r01, r02, r10, r11, r12, r20, r21, r22]
-                extrinsic_R_mat_ << robot_cfg_->extrinsic_R_[0], robot_cfg_->extrinsic_R_[1], robot_cfg_->extrinsic_R_[2],
-                                    robot_cfg_->extrinsic_R_[3], robot_cfg_->extrinsic_R_[4], robot_cfg_->extrinsic_R_[5],
-                                    robot_cfg_->extrinsic_R_[6], robot_cfg_->extrinsic_R_[7], robot_cfg_->extrinsic_R_[8];
-                Eigen::Quaternionf q_R(extrinsic_R_mat_);  // quaternion of R (Body->IMU)
-                extrinsic_q_inv_ = q_R.inverse();           // we need R_inv for quaternion transform
+        motor_bus_offsets_.push_back(motor_bus_offsets_.back() + n);
+    }
+    if (motor_bus_offsets_.back() != count) throw std::runtime_error("motor_num must sum to the motor count");
+
+    canfd_slot_.assign(count, -1);
+    for (size_t bus = 0; bus < buses; ++bus) {
+        if (interface_types[bus] != "canfd") continue;
+        // Match the batch drivers' motor_index_: XYN uses the low seven ID bits.
+        const bool xyn = types[bus] == "XYN";
+        const int max_id = (xyn || types[bus] == "RP") ? 7 : 8;
+        std::array<bool, 8> used{};
+        for (size_t i = motor_bus_offsets_[bus]; i < motor_bus_offsets_[bus + 1]; ++i) {
+            const int raw_id = motor_id_[i];
+            const int id = xyn ? (raw_id & 0x7f) : raw_id;
+            if (raw_id < 0 || raw_id > std::numeric_limits<uint16_t>::max() ||
+                id < 1 || id > max_id || used[id - 1]) {
+                throw std::runtime_error("Invalid or repeated CAN-FD slot on " + interfaces[bus] +
+                                         " for " + types[bus] + " motor ID " + std::to_string(raw_id));
             }
-        }
-        for (size_t ankle_idx = 0; ankle_idx < robot_cfg_->close_chain_motor_idx_.size(); ++ankle_idx) {
-            const long int idx = robot_cfg_->close_chain_motor_idx_[ankle_idx];
-            auto it = std::find(robot_cfg_->urdf2motor_.begin(), robot_cfg_->urdf2motor_.end(), idx);
-            if (it != robot_cfg_->urdf2motor_.end()) {
-                close_chain_joint_idx_.push_back(std::distance(robot_cfg_->urdf2motor_.begin(), it));
-            }
-        }
-        last_ankle_joint_target_.resize(close_chain_joint_idx_.size(), 0.0f);
-        if (robot_node["type"]) {
-            ankle_decouple_ = Decouple::create(robot_node["type"].as<std::string>());
-        } else {
-            ankle_decouple_ = nullptr;
-        }
-    } else {
-        throw std::runtime_error("Robot configuration not found in " + config_file);
-    }
-
-    thread_pool_ = std::make_unique<ThreadPool>(motors_cfg_->motor_interface_.size(), 46);
-
-    joint_q_ = std::vector<float>(motors_cfg_->motor_id_.size(), 0.0);
-    joint_vel_ = std::vector<float>(motors_cfg_->motor_id_.size(), 0.0);
-    joint_tau_ = std::vector<float>(motors_cfg_->motor_id_.size(), 0.0);
-    motor_pos_target_ = std::vector<float>(motors_cfg_->motor_id_.size(), 0.0);
-    motor_vel_target_ = std::vector<float>(motors_cfg_->motor_id_.size(), 0.0);
-    motor_kp_target_  = std::vector<float>(motors_cfg_->motor_id_.size(), 0.0);
-    motor_kd_target_  = std::vector<float>(motors_cfg_->motor_id_.size(), 0.0);
-    motor_tau_target_ = std::vector<float>(motors_cfg_->motor_id_.size(), 0.0);
-    joint_turn_ = std::vector<float>(motors_cfg_->motor_id_.size(), 0.0);
-}
-
-void RobotInterface::setup_motors(){
-    const size_t bus_count = motors_cfg_->motor_interface_.size();
-    motor_bus_offsets_.assign(bus_count + 1, 0);
-    for (size_t bus = 0; bus < bus_count; ++bus) {
-        motor_bus_offsets_[bus + 1] = motor_bus_offsets_[bus] +
-                                      static_cast<size_t>(motors_cfg_->motor_num_[bus]);
-    }
-
-    size_t count = 0;
-    motors_.resize(motors_cfg_->motor_id_.size());
-    for (size_t i = 0; i < motors_cfg_->motor_interface_.size(); ++i){
-        for (size_t j = 0; j < motors_cfg_->motor_num_[i]; ++j){
-            motors_[count] = MotorDriver::create_motor(motors_cfg_->motor_id_[count], motors_cfg_->motor_interface_type_[i], motors_cfg_->motor_interface_[i], motors_cfg_->motor_type_[i], motors_cfg_->motor_model_[count], motors_cfg_->master_id_offset_, motors_cfg_->motor_zero_offset_[count]);
-            count += 1;
+            used[id - 1] = true;
+            canfd_slot_[i] = id - 1;
         }
     }
-}
 
-void RobotInterface::setup_imu(){
-    imu_ = IMUDriver::create_imu(imu_cfg_->imu_id_, imu_cfg_->imu_interface_type_, imu_cfg_->imu_interface_, imu_cfg_->imu_type_, imu_cfg_->baudrate_);
+    motor_sign_ = robot["motor_sign"].as<std::vector<int>>();
+    const auto urdf2motor = robot["urdf2motor"].as<std::vector<int>>();
+    if (motor_sign_.size() != count || urdf2motor.size() != count) {
+        throw std::runtime_error("Expected one motor_sign and urdf2motor index per motor");
+    }
+    for (int sign : motor_sign_) {
+        if (sign != 1 && sign != -1) throw std::runtime_error("motor_sign must be 1 or -1");
+    }
+    motor2urdf_.assign(count, -1);
+    for (size_t joint = 0; joint < count; ++joint) {
+        const size_t motor = urdf2motor[joint];
+        if (motor >= count || motor2urdf_[motor] != -1) {
+            throw std::runtime_error("urdf2motor must be a permutation of the motor indices");
+        }
+        motor2urdf_[motor] = static_cast<int>(joint);
+    }
+    if (robot["close_chain_motor_idx"]) {
+        close_chain_motor_idx_ = robot["close_chain_motor_idx"].as<std::vector<int>>();
+    }
+    const auto& ankles = close_chain_motor_idx_;
+    if (!ankles.empty() && ankles.size() != 4) throw std::runtime_error("Expected four closed-chain motor indices");
+    for (int motor : ankles) {
+        if (static_cast<size_t>(motor) >= count || std::count(ankles.begin(), ankles.end(), motor) != 1) {
+            throw std::runtime_error("Invalid or repeated closed-chain motor index");
+        }
+        close_chain_joint_idx_.push_back(motor2urdf_[motor]);
+    }
+    if (robot["type"]) ankle_decouple_ = Decouple::create(robot["type"].as<std::string>());
+    if (robot["extrinsic_R"]) {
+        const auto rotation = robot["extrinsic_R"].as<std::array<double, 9>>();
+        extrinsic_R_mat_ = Eigen::Map<const Eigen::Matrix<double, 3, 3, Eigen::RowMajor>>(rotation.data()).cast<float>();
+        extrinsic_q_inv_ = Eigen::Quaternionf(extrinsic_R_mat_).inverse();
+    }
+
+    if (const auto imu = config["imu"]) {
+        const int id = imu["imu_id"] ? imu["imu_id"].as<int>() : 0;
+        const int baudrate = imu["baudrate"] ? imu["baudrate"].as<int>() : 0;
+        imu_ = IMUDriver::create_imu(id, imu["imu_interface_type"].as<std::string>(),
+                                     imu["imu_interface"].as<std::string>(), imu["imu_type"].as<std::string>(), baudrate);
+    }
+    motors_.reserve(count);
+    for (size_t bus = 0; bus < buses; ++bus) {
+        for (size_t i = motor_bus_offsets_[bus]; i < motor_bus_offsets_[bus + 1]; ++i) {
+            motors_.push_back(MotorDriver::create_motor(motor_id_[i], interface_types[bus], interfaces[bus],
+                                                        types[bus], models[i], master_offset, offsets[i]));
+        }
+    }
+    thread_pool_ = std::make_unique<ThreadPool>(buses, 46);
+    joint_q_.resize(count);
+    joint_vel_.resize(count);
+    joint_tau_.resize(count);
+    motor_pos_target_.resize(count);
+    motor_vel_target_.resize(count);
+    motor_kp_target_.resize(count);
+    motor_kd_target_.resize(count);
+    motor_tau_target_.resize(count);
+    joint_turn_.resize(count);
 }
 
 void RobotInterface::forward_close_chain() {
@@ -140,29 +154,34 @@ void RobotInterface::forward_close_chain() {
     }
 }
 
+// Caller holds joint_mutex_. Closed-chain control also needs the raw motor values.
+void RobotInterface::read_motor_feedback_locked() {
+    {
+        std::lock_guard<std::mutex> lock(motors_mutex_);
+        for (size_t i = 0; i < motors_.size(); ++i) {
+            const auto& motor = motors_[i];
+            const auto joint = motor2urdf_[i];
+            const float sign = static_cast<float>(motor_sign_[i]);
+            joint_q_[joint] = motor->get_motor_pos() * sign - joint_turn_[i];
+            joint_vel_[joint] = motor->get_motor_spd() * sign;
+            joint_tau_[joint] = motor->get_motor_current() * sign;
+        }
+    }
+    throw_if_motors_offline();
+}
+
 void RobotInterface::read_joints() {
     if (!is_init_.load()) {
         throw std::runtime_error("Motors are not initialized");
     }
-    std::unique_lock<std::mutex> lock(joint_mutex_);
-    {
-        std::unique_lock<std::mutex> motor_lock(motors_mutex_);
-        for (size_t idx = 0; idx < motors_.size(); ++idx) {
-            const auto& motor = motors_[idx];
-            const float sign = static_cast<float>(robot_cfg_->motor_sign_[idx]);
-            joint_q_[motor2urdf_[idx]] = motor->get_motor_pos() * sign - joint_turn_[idx];
-            joint_vel_[motor2urdf_[idx]] = motor->get_motor_spd() * robot_cfg_->motor_sign_[idx];
-            joint_tau_[motor2urdf_[idx]] = motor->get_motor_current() * robot_cfg_->motor_sign_[idx];
-        }
-    }
-    throw_if_motors_offline();
-
+    std::lock_guard<std::mutex> lock(joint_mutex_);
+    read_motor_feedback_locked();
     if (!close_chain_joint_idx_.empty() && ankle_decouple_) {
         forward_close_chain();
     }
 }
 
-void RobotInterface::read_imu() {
+void RobotInterface::sample_imu(ImuState& out) {
     if (!imu_) {
         throw std::runtime_error("IMU is not initialized");
     }
@@ -176,11 +195,8 @@ void RobotInterface::read_imu() {
     Eigen::Map<const Eigen::Vector3f> omega_imu(raw_ang_vel.data());
     const Eigen::Vector3f omega_body = extrinsic_R_mat_ * omega_imu;
 
-    quat_buf_[0] = q_body.w();
-    quat_buf_[1] = q_body.x();
-    quat_buf_[2] = q_body.y();
-    quat_buf_[3] = q_body.z();
-    Eigen::Map<Eigen::Vector3f>(ang_vel_buf_.data()) = omega_body;
+    out.quat = {q_body.w(), q_body.x(), q_body.y(), q_body.z()};
+    out.ang_vel = {omega_body.x(), omega_body.y(), omega_body.z()};
 }
 
 static void validate_gains(const std::vector<float>& kp, const std::vector<float>& kd, size_t count) {
@@ -197,46 +213,25 @@ void RobotInterface::apply_action(const std::vector<float>& p,
                                   const std::vector<float>& kd,
                                   const std::vector<float>& tau) {
     std::unique_lock<std::mutex> command_lock(command_mutex_);
-    if(!is_init_.load()){
-        return;
+    if (!is_init_.load()) return;
+    const auto valid = [count = motors_.size()](const std::vector<float>& values) {
+        return values.size() == count &&
+               std::all_of(values.begin(), values.end(), [](float x) { return std::isfinite(x); });
+    };
+    if (!valid(p) || (!v.empty() && !valid(v)) || (!tau.empty() && !valid(tau))) {
+        throw std::invalid_argument("Supply one finite value per joint for p, v and tau; v and tau may be empty");
     }
     validate_gains(kp, kd, motors_.size());
     const bool use_close_chain_position = !close_chain_joint_idx_.empty() && ankle_decouple_;
+    std::array<float, 4> ankle_target{};
     control_started_ = true;
 
     {
-        std::unique_lock<std::mutex> lock(joint_mutex_);
-        {
-            std::unique_lock<std::mutex> motor_lock(motors_mutex_);
-            for (size_t idx = 0; idx < motors_.size(); ++idx) {
-                const auto& motor = motors_[idx];
-                const float motor_pos = motor->get_motor_pos();
-                const float motor_vel = motor->get_motor_spd();
-                const float motor_tau = motor->get_motor_current();
-                const float sign = static_cast<float>(robot_cfg_->motor_sign_[idx]);
-                joint_q_[motor2urdf_[idx]] = motor_pos * sign - joint_turn_[idx];
-                joint_vel_[motor2urdf_[idx]] = motor_vel * robot_cfg_->motor_sign_[idx];
-                joint_tau_[motor2urdf_[idx]] = motor_tau * robot_cfg_->motor_sign_[idx];
-            }
-        }
-        throw_if_motors_offline();
+        std::lock_guard<std::mutex> lock(joint_mutex_);
+        read_motor_feedback_locked();
 
-        if (use_close_chain_position){
-            auto kp_cc = [&](size_t i) -> double {
-                return static_cast<double>(kp[close_chain_joint_idx_[i]]);
-            };
-            auto kd_cc = [&](size_t i) -> double {
-                return static_cast<double>(kd[close_chain_joint_idx_[i]]);
-            };
-            auto vel_target_cc = [&](size_t i) -> double {
-                return v.empty() ? 0.0 : static_cast<double>(v[close_chain_joint_idx_[i]]);
-            };
-            auto tau_ff_cc = [&](size_t i) -> double {
-                return tau.empty() ? 0.0 : static_cast<double>(tau[close_chain_joint_idx_[i]]);
-            };
-
-            std::array<float, 4> motor_pos{};
-            std::array<float, 4> motor_vel{};
+        if (use_close_chain_position) {
+            std::array<double, 4> motor_pos{}, motor_vel{};
             for (size_t i = 0; i < motor_pos.size(); ++i) {
                 const int joint_idx = close_chain_joint_idx_[i];
                 motor_pos[i] = joint_q_[joint_idx];
@@ -249,28 +244,20 @@ void RobotInterface::apply_action(const std::vector<float>& p,
             for (size_t pair = 0; pair < 2; ++pair) {
                 const bool left = (pair == 0);
                 const size_t off = pair * 2;
-                const int idx1 = close_chain_joint_idx_[off];
-                const int idx2 = close_chain_joint_idx_[off + 1];
-                const double motor_kp1 = kp_cc(off);
-                const double motor_kp2 = kp_cc(off + 1);
-                const double motor_kd1 = kd_cc(off);
-                const double motor_kd2 = kd_cc(off + 1);
-
-                q << joint_q_[idx1], joint_q_[idx2];
-                vel << joint_vel_[idx1], joint_vel_[idx2];
-                tau_cc << motor_kp1 * (p[idx1] - q[0]) + motor_kd1 * (vel_target_cc(off)     - vel[0]) + tau_ff_cc(off),
-                          motor_kp2 * (p[idx2] - q[1]) + motor_kd2 * (vel_target_cc(off + 1) - vel[1]) + tau_ff_cc(off + 1);
+                for (size_t j = 0; j < 2; ++j) {
+                    const int joint = close_chain_joint_idx_[off + j];
+                    q[j] = joint_q_[joint];
+                    vel[j] = joint_vel_[joint];
+                    const double target_vel = v.empty() ? 0.0 : v[joint];
+                    const double feedforward = tau.empty() ? 0.0 : tau[joint];
+                    tau_cc[j] = kp[joint] * (p[joint] - q[j]) + kd[joint] * (target_vel - vel[j]) + feedforward;
+                }
                 ankle_decouple_->get_decoupleQVT(q, vel, tau_cc, left);
-
-                const double theta1 = motor_pos[off];
-                const double theta2 = motor_pos[off + 1];
-                const double theta_vel1 = motor_vel[off];
-                const double theta_vel2 = motor_vel[off + 1];
-
-                last_ankle_joint_target_[off] = static_cast<float>(
-                    theta1 + (tau_cc[0] + motor_kd1 * theta_vel1) / motor_kp1);
-                last_ankle_joint_target_[off + 1] = static_cast<float>(
-                    theta2 + (tau_cc[1] + motor_kd2 * theta_vel2) / motor_kp2);
+                for (size_t j = 0; j < 2; ++j) {
+                    const size_t i = off + j;
+                    const int joint = close_chain_joint_idx_[i];
+                    ankle_target[i] = static_cast<float>(motor_pos[i] + (tau_cc[j] + kd[joint] * motor_vel[i]) / kp[joint]);
+                }
             }
         }
     }
@@ -286,9 +273,9 @@ void RobotInterface::apply_action(const std::vector<float>& p,
             motor_tau_target_[i] = tau.empty() ? 0.0f : tau[ji];
         }
         if (use_close_chain_position) {
-            for (size_t ankle_idx = 0; ankle_idx < last_ankle_joint_target_.size(); ++ankle_idx) {
-                const size_t motor_idx = robot_cfg_->close_chain_motor_idx_[ankle_idx];
-                motor_pos_target_[motor_idx] = last_ankle_joint_target_[ankle_idx];
+            for (size_t ankle_idx = 0; ankle_idx < ankle_target.size(); ++ankle_idx) {
+                const size_t motor_idx = close_chain_motor_idx_[ankle_idx];
+                motor_pos_target_[motor_idx] = ankle_target[ankle_idx];
                 motor_vel_target_[motor_idx] = 0.0f;
                 motor_tau_target_[motor_idx] = 0.0f;
             }
@@ -308,7 +295,7 @@ void RobotInterface::reset_joints(std::vector<double> joint_default_angle,
     validate_gains(kp, kd, motors_.size());
     if (joint_default_angle.size() != motors_.size() ||
         !std::all_of(joint_default_angle.begin(), joint_default_angle.end(),
-                     [](double value) { return std::isfinite(value); })) {
+                     [](double value) { return std::abs(value) <= std::numeric_limits<float>::max(); })) {
         throw std::invalid_argument("Reset targets must contain one finite angle per motor");
     }
 
@@ -326,6 +313,7 @@ void RobotInterface::reset_joints(std::vector<double> joint_default_angle,
     const std::vector<float> start_joint_q = get_joint_q();
     control_started_ = true;
     auto next_frame = std::chrono::steady_clock::now();
+    std::vector<double> joint_target(joint_default_angle.size());
 
     for (int step = 0; step <= reset_steps; ++step) {
         if (!is_init_.load()) {
@@ -333,7 +321,6 @@ void RobotInterface::reset_joints(std::vector<double> joint_default_angle,
         }
         const double phase = static_cast<double>(step) / reset_steps;
         const double blend = phase * phase * (3.0 - 2.0 * phase);
-        std::vector<double> joint_target(joint_default_angle.size());
         for (size_t i = 0; i < joint_target.size(); ++i) {
             joint_target[i] = start_joint_q[i] +
                               blend * (joint_default_angle[i] - start_joint_q[i]);
@@ -354,11 +341,12 @@ void RobotInterface::reset_joints(std::vector<double> joint_default_angle,
 
         {
             std::unique_lock<std::mutex> lock(motors_mutex_);
-            for (size_t i = 0; i < motor_pos_target_.size(); i++){
-                motor_pos_target_[i] = static_cast<float>(joint_target[motor2urdf_[i]]);
+            for (size_t i = 0; i < motor_pos_target_.size(); ++i) {
+                const auto joint = motor2urdf_[i];
+                motor_pos_target_[i] = static_cast<float>(joint_target[joint]);
                 motor_vel_target_[i] = 0.0f;
-                motor_kp_target_[i]  = kp[motor2urdf_[i]] * (1.0f / 2.5f);
-                motor_kd_target_[i]  = kd[motor2urdf_[i]];
+                motor_kp_target_[i]  = kp[joint] * (1.0f / 2.5f);
+                motor_kd_target_[i]  = kd[joint];
                 motor_tau_target_[i] = 0.0f;
             }
         }
@@ -411,7 +399,7 @@ void RobotInterface::refresh_joints_impl() {
     {
         std::unique_lock<std::mutex> motor_lock(motors_mutex_);
         for (size_t idx = 0; idx < motors_.size(); ++idx) {
-            const float sign = static_cast<float>(robot_cfg_->motor_sign_[idx]);
+            const float sign = static_cast<float>(motor_sign_[idx]);
             const float position = motors_[idx]->get_motor_pos() * sign;
             joint_turn_[idx] = position - wrap_joint(position);
         }
@@ -470,15 +458,11 @@ void RobotInterface::motors_mit_cmd() {
     for (size_t bus = 0; bus + 1 < motor_bus_offsets_.size(); ++bus) {
         const size_t start_count = motor_bus_offsets_[bus];
         const size_t end_count = motor_bus_offsets_[bus + 1];
-        if (motors_cfg_->motor_interface_type_[bus] == "canfd") {
+        if (canfd_slot_[start_count] >= 0) {
             float pos[8] = {}, vel[8] = {}, kp[8] = {}, kd[8] = {}, tau[8] = {};
             for (size_t idx = start_count; idx < end_count; ++idx) {
-                const long int motor_id = motors_cfg_->motor_id_[idx];
-                const size_t slot = (motor_id > 0 && motor_id <= 8)
-                    ? static_cast<size_t>(motor_id - 1)
-                    : idx - start_count;
-                if (slot >= 8) continue;
-                const float sign = static_cast<float>(robot_cfg_->motor_sign_[idx]);
+                const int slot = canfd_slot_[idx];
+                const float sign = static_cast<float>(motor_sign_[idx]);
                 pos[slot] = (motor_pos_target_[idx] + joint_turn_[idx]) * sign;
                 vel[slot] = motor_vel_target_[idx] * sign;
                 kp[slot]  = motor_kp_target_[idx];
@@ -488,7 +472,7 @@ void RobotInterface::motors_mit_cmd() {
             motors_[start_count]->motor_mit_cmd(pos, vel, kp, kd, tau);
         } else {
             for (size_t idx = start_count; idx < end_count; ++idx) {
-                const float sign = static_cast<float>(robot_cfg_->motor_sign_[idx]);
+                const float sign = static_cast<float>(motor_sign_[idx]);
                 const float motor_target = (motor_pos_target_[idx] + joint_turn_[idx]) * sign;
                 motors_[idx]->motor_mit_cmd(motor_target,
                                              motor_vel_target_[idx] * sign,
@@ -511,7 +495,7 @@ void RobotInterface::throw_if_motors_offline() const {
             offline_motors += ", ";
         }
         offline_motors += motors_[idx]->get_can_name() + "/id=" +
-                          std::to_string(motors_cfg_->motor_id_[idx]) +
+                          std::to_string(motor_id_[idx]) +
                           "(count=" + std::to_string(response_count) + ")";
     }
     if (!offline_motors.empty()) {

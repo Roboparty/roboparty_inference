@@ -31,18 +31,8 @@ void InferenceNode::setup_topics(const std::string& perception_topic) {
 }
 
 void InferenceNode::subs_joy_callback(const std::shared_ptr<sensor_msgs::msg::Joy> msg) {
-    const auto button = [&](size_t i) { return i < msg->buttons.size() && msg->buttons[i] == 1; };
-    const auto axis = [&](size_t i) { return i < msg->axes.size() ? msg->axes[i] : 0.0f; };
-    enum { A, B, X, Y, LB, RB, Left, Right };
-    std::array<bool, 8> events{button(A), button(B), button(X), button(Y),
-                               playback_.size() && button(LB), playback_.size() && button(RB),
-                               playback_.size() > 1 && axis(6) > 0.5f, playback_.size() > 1 && axis(6) < -0.5f};
-    for (size_t i = 0; i < events.size(); ++i) {
-        const bool pressed = events[i];
-        events[i] = pressed && !joy_pressed_[i];
-        joy_pressed_[i] = pressed;
-    }
-    if (events[Y]) {
+    const auto events = joy_mapper_.process_actions(msg->axes, msg->buttons);
+    if (events[JoyAction::ToggleJoyControl]) {
         use_joy_velocity_ = !use_joy_velocity_;
         {
             std::lock_guard<std::mutex> lock(cmd_mutex_);
@@ -51,12 +41,7 @@ void InferenceNode::subs_joy_callback(const std::shared_ptr<sensor_msgs::msg::Jo
         RCLCPP_INFO(get_logger(), "Controlled by %s", use_joy_velocity_ ? "joy" : "/cmd_vel");
     } else if (use_joy_velocity_) {
         std::lock_guard<std::mutex> lock(cmd_mutex_);
-        const float yaw = axis(2) < 0 ? -axis(2) : std::min(axis(5), 0.0f);
-        cmd_vel_ = {axis(4), axis(3), yaw};
-        for (size_t i = 0; i < cmd_vel_.size(); ++i) {
-            const float lo = active_clip_cmd_[2 * i], hi = active_clip_cmd_[2 * i + 1];
-            cmd_vel_[i] = std::clamp(cmd_vel_[i] * hi, lo, hi);
-        }
+        cmd_vel_ = joy_mapper_.compute_cmd_vel(msg->axes, active_clip_cmd_);
     }
     const auto run = [this](auto action) {
         try {
@@ -66,25 +51,25 @@ void InferenceNode::subs_joy_callback(const std::shared_ptr<sensor_msgs::msg::Jo
             RCLCPP_WARN(get_logger(), "%s", e.what());
         }
     };
-    if (events[X]) {
+    if (events[JoyAction::ToggleMotors]) {
         run(robot_->is_init_ ? &InferenceNode::deinit_motors : &InferenceNode::init_motors);
     }
-    if (events[A]) run(&InferenceNode::start_joint_reset);
-    if (events[B]) {
+    if (events[JoyAction::ResetJoints]) run(&InferenceNode::start_joint_reset);
+    if (events[JoyAction::ToggleInference]) {
         run(is_running_ ? &InferenceNode::stop_inference : &InferenceNode::start_inference);
     }
     const auto select_entry = [&](size_t offset) {
         selected_entry_idx_ = (selected_entry_idx_ + offset) % playback_.size();
         RCLCPP_INFO(get_logger(), "Selected %s", playback_.entry(selected_entry_idx_).name.c_str());
     };
-    if (events[Left]) select_entry(playback_.size() - 1);
-    if (events[Right]) select_entry(1);
-    if (!events[LB] && !events[RB]) return;
+    if (events[JoyAction::SelectPrev]) select_entry(playback_.size() - 1);
+    if (events[JoyAction::SelectNext]) select_entry(1);
+    if (!events[JoyAction::Play] && !events[JoyAction::Return]) return;
     if (!is_running_) {
-        if (events[LB]) RCLCPP_WARN(get_logger(), "Start inference before playing an entry");
+        if (events[JoyAction::Play]) RCLCPP_WARN(get_logger(), "Start inference before playing an entry");
         return;
     }
-    if (events[RB]) {
+    if (events[JoyAction::Return]) {
         set_pending_switch({SwitchRequestType::Return, 0});
     } else {
         set_pending_switch({SwitchRequestType::Play, selected_entry_idx_});

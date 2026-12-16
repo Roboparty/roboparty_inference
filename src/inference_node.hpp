@@ -27,6 +27,7 @@
 #include "utils/motion_loader.hpp"
 #include "utils/latent_loader.hpp"
 #include "utils/playback.hpp"
+#include "utils/joy_mapper.hpp"
 #include "utils/policy_config.hpp"
 #include <std_srvs/srv/trigger.hpp>
 #include "robot_interface.hpp"
@@ -105,7 +106,7 @@ class InferenceNode : public rclcpp::Node {
     float policy_dt_ = 0.0f;
     Playback playback_;  // Changing the active entry also takes interrupt_mutex_.
     size_t selected_entry_idx_ = 0;
-    std::array<bool, 8> joy_pressed_{};
+    JoyMapper joy_mapper_;
     int perception_obs_num_ = 0, joint_num_ = 23;
     std::unique_ptr<Ort::Env> env_;
 

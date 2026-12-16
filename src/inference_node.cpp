@@ -37,6 +37,8 @@ InferenceNode::InferenceNode() : Node("inference_node") {
     const auto robot_dir = std::string(ROOT_DIR) + "robots/" + robot_name;
     const auto robot_config = declare_parameter<std::string>("robot_config", robot_dir + "/robot.yaml");
     const auto policy_config = declare_parameter<std::string>("policy_config", robot_dir + "/configs/default.yaml");
+    const auto joy_config =
+        declare_parameter<std::string>("joy_config", std::string(ROOT_DIR) + "configs/joy/xbox_xinput.yaml");
     const auto model_dir = declare_parameter<std::string>("model_dir", robot_dir + "/models");
     const auto motion_dir = declare_parameter<std::string>("motion_dir", robot_dir + "/motions");
     const auto latent_dir = declare_parameter<std::string>("latent_dir", robot_dir + "/latents");
@@ -55,6 +57,11 @@ InferenceNode::InferenceNode() : Node("inference_node") {
         policies_[i].spec = std::move(config.policies[i]);
         setup_policy(static_cast<int>(i), motion_dir, latent_dir);
     }
+
+    joy_mapper_.load_file(joy_config, playback_.size());
+    rcl_interfaces::msg::ParameterDescriptor descriptor;
+    descriptor.read_only = true;
+    declare_parameter<std::string>("joy_controls", joy_mapper_.controls(), descriptor, true);
 
     robot_ = std::make_unique<RobotInterface>(robot_config, dt_);
     if (robot_->joint_count() != static_cast<size_t>(joint_num_)) {

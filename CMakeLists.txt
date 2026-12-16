@@ -93,9 +93,7 @@ install(TARGETS robot utils
   ARCHIVE DESTINATION lib
   LIBRARY DESTINATION lib
   RUNTIME DESTINATION bin)
-install(DIRECTORY launch 
-  DESTINATION share/${PROJECT_NAME})
-install(DIRECTORY robots
+install(DIRECTORY launch configs robots
   DESTINATION share/${PROJECT_NAME}
 )
 

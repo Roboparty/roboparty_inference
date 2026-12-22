@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <limits>
 #include <thread>
 #include <yaml-cpp/yaml.h>
@@ -135,6 +136,17 @@ RobotInterface::RobotInterface(const std::string& config_file, double control_dt
     joint_turn_.resize(count);
 }
 
+RobotInterface::~RobotInterface() {
+    if (!is_init_.load()) return;
+    try {
+        deinit_motors();
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "Motor shutdown error: %s\n", e.what());
+    } catch (...) {
+        std::fprintf(stderr, "Unknown motor shutdown error\n");
+    }
+}
+
 void RobotInterface::forward_close_chain() {
     Eigen::Vector2d q, vel, tau;
     for (size_t pair = 0; pair < 2; ++pair) {
@@ -167,12 +179,12 @@ void RobotInterface::read_motor_feedback_locked() {
             joint_tau_[joint] = motor->get_motor_current() * sign;
         }
     }
-    throw_if_motors_offline();
+    check_motor_feedback(offline_threshold_cycles_, false);
 }
 
 void RobotInterface::read_joints() {
     if (!is_init_.load()) {
-        throw std::runtime_error("Motors are not initialized");
+        throw Error(Error::INVALID_STATE, "Motors are not initialized");
     }
     std::lock_guard<std::mutex> lock(joint_mutex_);
     read_motor_feedback_locked();
@@ -291,6 +303,9 @@ void RobotInterface::reset_joints(std::vector<double> joint_default_angle,
     if (!reset_lock.owns_lock()) {
         throw std::runtime_error("Joint reset is already in progress");
     }
+    reset_completed_.store(false);
+    // Allow for the optional 1 s feedback refresh and the 4 s trajectory.
+    const auto deadline = std::chrono::steady_clock::now() + reset_timeout;
     std::unique_lock<std::mutex> command_lock(command_mutex_);
     validate_gains(kp, kd, motors_.size());
     if (joint_default_angle.size() != motors_.size() ||
@@ -304,7 +319,14 @@ void RobotInterface::reset_joints(std::vector<double> joint_default_angle,
     constexpr int reset_steps = reset_duration_ms / reset_period_ms;
     const auto reset_period = std::chrono::milliseconds(reset_period_ms);
 
-    reset_completed_.store(false);
+    const auto check_reset = [this, deadline] {
+        if (!is_init_.load()) throw std::runtime_error("Joint reset interrupted by deinitialization");
+        if (std::chrono::steady_clock::now() >= deadline) {
+            throw Error(Error::TIMEOUT, "Joint reset timed out after 8000 ms");
+        }
+        // The reset trajectory runs at 50 Hz, independently of control_dt.
+        check_motor_feedback(100 / reset_period_ms, true);
+    };
     if (!control_started_) {
         refresh_joints_impl();
     } else {
@@ -316,9 +338,7 @@ void RobotInterface::reset_joints(std::vector<double> joint_default_angle,
     std::vector<double> joint_target(joint_default_angle.size());
 
     for (int step = 0; step <= reset_steps; ++step) {
-        if (!is_init_.load()) {
-            throw std::runtime_error("Joint reset interrupted by deinitialization");
-        }
+        check_reset();
         const double phase = static_cast<double>(step) / reset_steps;
         const double blend = phase * phase * (3.0 - 2.0 * phase);
         for (size_t i = 0; i < joint_target.size(); ++i) {
@@ -364,25 +384,25 @@ void RobotInterface::reset_joints(std::vector<double> joint_default_angle,
             motor_kp_target_[i] = kp[motor2urdf_[i]];
         }
     }
+    check_reset();
     motors_mit_cmd();
     read_joints();
     std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
-    if (is_init_.load()) {
-        reset_completed_.store(true);
-    }
+    check_reset();
+    reset_completed_.store(true);
 }
 
 void RobotInterface::refresh_joints() {
     std::unique_lock<std::mutex> command_lock(command_mutex_, std::try_to_lock);
     if (!command_lock.owns_lock() || control_started_) {
-        throw std::runtime_error("Motor refresh is only allowed before control starts");
+        throw Error(Error::INVALID_STATE, "Motor refresh is only allowed before control starts");
     }
     refresh_joints_impl();
 }
 
 void RobotInterface::refresh_joints_impl() {
     if (!is_init_.load()) {
-        throw std::runtime_error("Motors are not initialized");
+        throw Error(Error::INVALID_STATE, "Motors are not initialized");
     }
     exec_motors_parallel([this](std::shared_ptr<MotorDriver>& motor, int) {
         // RP refresh can enable a motor, so cancellation must also gate refresh sends.
@@ -410,7 +430,7 @@ void RobotInterface::refresh_joints_impl() {
 void RobotInterface::set_zeros() {
     std::unique_lock<std::mutex> command_lock(command_mutex_);
     if (!is_init_.load()) {
-        throw std::runtime_error("Motors are not initialized");
+        throw Error(Error::INVALID_STATE, "Motors are not initialized");
     }
     exec_motors_parallel([](std::shared_ptr<MotorDriver>& motor, int) {
         motor->set_motor_zero();
@@ -429,25 +449,75 @@ void RobotInterface::init_motors() {
     std::unique_lock<std::mutex> command_lock(command_mutex_);
     std::unique_lock<std::mutex> lifecycle_lock(lifecycle_mutex_);
     if (is_init_.load()) {
-        throw std::runtime_error("Motors are already initialized");
+        throw Error(Error::INVALID_STATE, "Motors are already initialized");
     }
-    exec_motors_parallel([](std::shared_ptr<MotorDriver>& motor, int) {
-        motor->init_motor();
-    });
-    control_started_ = false;
     reset_completed_.store(false);
+    try {
+        exec_motors_parallel([](std::shared_ptr<MotorDriver>& motor, int) {
+            const auto error = motor->init_motor();
+            if (error) throw std::runtime_error("Motor init error_id=" + std::to_string(error));
+        });
+        // Each current driver sends at least three commands, ending with a
+        // refresh. Allow delayed replies and a send racing with a reply.
+        constexpr int init_threshold = 3;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+        while (std::chrono::steady_clock::now() < deadline &&
+               std::any_of(motors_.begin(), motors_.end(), [](const auto& motor) {
+                   return motor->get_response_count() >= init_threshold;
+               })) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        check_motor_feedback(init_threshold, true);
+    } catch (const std::exception& init_error) {
+        // A failure on any bus may leave motors already enabled on other buses.
+        try {
+            disable_all_motors();
+        } catch (const Error& cleanup_error) {
+            auto joints = cleanup_error.joints;
+            const auto* motor = dynamic_cast<const Error*>(&init_error);
+            if (motor) {
+                for (const auto& joint : motor->joints) {
+                    if (std::find(joints.begin(), joints.end(), joint) == joints.end()) joints.push_back(joint);
+                }
+            }
+            const auto message = std::string(init_error.what()) + "; rollback: " + cleanup_error.what();
+            throw Error(motor ? motor->code : cleanup_error.code, message, std::move(joints));
+        }
+        throw;
+    }
+    control_started_ = false;
     is_init_.store(true);
 }
 
 void RobotInterface::deinit_motors() {
     std::unique_lock<std::mutex> lifecycle_lock(lifecycle_mutex_);
     if (!is_init_.exchange(false)) {
-        throw std::runtime_error("Motors are already deinitialized");
+        throw Error(Error::INVALID_STATE, "Motors are already deinitialized");
     }
     reset_completed_.store(false);
-    exec_motors_parallel([](std::shared_ptr<MotorDriver>& motor, int) {
-        motor->deinit_motor();
+    disable_all_motors();
+}
+
+void RobotInterface::disable_all_motors() {
+    // A failure must not prevent subsequent motors on the same bus from stopping.
+    std::vector<std::string> errors(motors_.size());
+    exec_motors_parallel([&errors](std::shared_ptr<MotorDriver>& motor, int idx) {
+        try {
+            motor->deinit_motor();
+        } catch (const std::exception& e) {
+            errors[idx] = e.what();
+        } catch (...) {
+            errors[idx] = "Unknown driver error";
+        }
     });
+    std::vector<std::string> joints;
+    std::string details;
+    for (size_t i = 0; i < errors.size(); ++i) {
+        if (errors[i].empty()) continue;
+        joints.push_back(joint_name(i));
+        details += " " + motor_label(i) + ": " + errors[i];
+    }
+    if (!joints.empty()) throw Error(Error::MOTOR_FAULT, "Failed to disable motors:" + details, std::move(joints));
 }
 
 void RobotInterface::motors_mit_cmd() {
@@ -484,21 +554,38 @@ void RobotInterface::motors_mit_cmd() {
     }
 }
 
-void RobotInterface::throw_if_motors_offline() const {
-    std::string offline_motors;
+std::string RobotInterface::joint_name(size_t idx) const {
+    return "joint_" + std::to_string(motor2urdf_[idx] + 1);
+}
+
+std::string RobotInterface::motor_label(size_t idx) const {
+    return joint_name(idx) + " " + motors_[idx]->get_can_name() + "/id=" + std::to_string(motor_id_[idx]);
+}
+
+void RobotInterface::check_motor_feedback(int offline_threshold, bool check_faults) const {
+    // Do not allocate or format diagnostics on a healthy control cycle.
+    std::string details;
+    std::vector<std::string> joints;
+    bool offline = false;
     for (size_t idx = 0; idx < motors_.size(); ++idx) {
-        const int response_count = motors_[idx]->get_response_count();
-        if (response_count < offline_threshold_cycles_) {
-            continue;
+        const int count = offline_threshold > 0 ? motors_[idx]->get_response_count() : 0;
+        const int error = check_faults ? motors_[idx]->get_error_id() : 0;
+        const bool missing = offline_threshold > 0 && count >= offline_threshold;
+        if (!missing && !error) continue;
+        joints.push_back(joint_name(idx));
+        if (!details.empty()) details += ", ";
+        details += motor_label(idx);
+        if (missing) {
+            offline = true;
+            details += " (count=" + std::to_string(count) + ")";
         }
-        if (!offline_motors.empty()) {
-            offline_motors += ", ";
-        }
-        offline_motors += motors_[idx]->get_can_name() + "/id=" +
-                          std::to_string(motor_id_[idx]) +
-                          "(count=" + std::to_string(response_count) + ")";
+        if (error) details += " (error_id=" + std::to_string(error) + ")";
     }
-    if (!offline_motors.empty()) {
-        throw std::runtime_error("Motors offline: " + offline_motors);
-    }
+    if (offline) throw Error(Error::MOTOR_OFFLINE, "Motors offline: " + details, std::move(joints));
+    if (!joints.empty()) throw Error(Error::MOTOR_FAULT, "Motor fault: " + details, std::move(joints));
+}
+
+void RobotInterface::check_motor_faults() const {
+    // Only inspect the last error bytes; idle motors need not produce periodic feedback.
+    check_motor_feedback(0, true);
 }

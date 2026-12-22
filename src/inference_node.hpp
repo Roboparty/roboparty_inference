@@ -19,19 +19,24 @@
 #include <chrono>
 #include <filesystem>
 #include <thread>
+#include <functional>
 #include <rclcpp/rclcpp.hpp>
 #include <sensor_msgs/msg/imu.hpp>
 #include <sensor_msgs/msg/joint_state.hpp>
 #include <sensor_msgs/msg/joy.hpp>
 #include <geometry_msgs/msg/twist.hpp>
 #include <std_msgs/msg/float32_multi_array.hpp>
+#include <std_srvs/srv/trigger.hpp>
+#include <roboparty_inference/msg/policy_catalog.hpp>
+#include <roboparty_inference/msg/robot_event.hpp>
+#include <roboparty_inference/msg/robot_status.hpp>
+#include <roboparty_inference/srv/select_policy.hpp>
 #include "utils/motion_loader.hpp"
 #include "utils/latent_loader.hpp"
 #include "utils/playback.hpp"
 #include "utils/joy_mapper.hpp"
 #include "utils/policy_config.hpp"
 #include "utils/reference_generator.hpp"
-#include <std_srvs/srv/trigger.hpp>
 #include "robot_interface.hpp"
 
 class InferenceNode;
@@ -98,10 +103,44 @@ class InferenceNode : public rclcpp::Node {
 
     InferenceNode();
     ~InferenceNode() override;
+    int shutdown();
 
    private:
+    using RobotEvent = roboparty_inference::msg::RobotEvent;
+    using RobotStatus = roboparty_inference::msg::RobotStatus;
+
+    enum class Command {
+        InitMotors,
+        DeinitMotors,
+        ResetJoints,
+        StartInference,
+        StopInference,
+        SelectPolicy,
+        PlaySelected,
+        ReturnToInitial,
+        SetZeros,
+        ClearErrors,
+        RefreshJoints,
+        ReadJoints,
+        ReadImu,
+    };
+
     void setup_topics(const std::string& perception_topic, const std::string& live_topic);
     void setup_services();
+    RobotEvent run_command(Command command);
+    RobotEvent run_command(Command command, std::function<std::string()> action);
+    void finish_reset();
+    void finish_async();
+    void finish_switch(bool cancel);
+    void report_fatal(const char* operation, const std::exception& error);
+    RobotStatus make_status_locked();
+    std::mutex status_mutex_;
+    struct Deadline {
+        const char* operation = nullptr;
+        std::chrono::steady_clock::time_point at{};
+    } command_deadline_, reset_deadline_;
+    std::atomic<int> fatal_exit_code_{0};
+    std::string last_motor_fault_;
 
     std::unique_ptr<RobotInterface> robot_;
     std::atomic<bool> is_running_{false};
@@ -112,7 +151,7 @@ class InferenceNode : public rclcpp::Node {
     Playback playback_;  // Changing the active entry also takes interrupt_mutex_.
     LiveReference live_reference_;
     std::optional<Eigen::Quaternionf> reference_yaw_offset_;
-    size_t selected_entry_idx_ = 0;
+    std::atomic<size_t> selected_entry_idx_{Playback::initial};
     JoyMapper joy_mapper_;
     int perception_obs_num_ = 0, joint_num_ = 23;
     std::unique_ptr<Ort::Env> env_;
@@ -125,11 +164,20 @@ class InferenceNode : public rclcpp::Node {
     rclcpp::Publisher<sensor_msgs::msg::JointState>::SharedPtr action_publisher_;
     rclcpp::Publisher<sensor_msgs::msg::Imu>::SharedPtr imu_publisher_;
     rclcpp::Publisher<sensor_msgs::msg::JointState>::SharedPtr joint_state_publisher_;
+    rclcpp::Publisher<roboparty_inference::msg::RobotStatus>::SharedPtr status_publisher_;
+    rclcpp::Publisher<RobotEvent>::SharedPtr event_publisher_;
+    rclcpp::Publisher<roboparty_inference::msg::PolicyCatalog>::SharedPtr catalog_publisher_;
+    std::vector<rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr> services_;
+    rclcpp::Service<roboparty_inference::srv::SelectPolicy>::SharedPtr select_service_;
+    rclcpp::TimerBase::SharedPtr result_timer_, status_timer_;
+    rclcpp::CallbackGroup::SharedPtr status_group_;
     rclcpp::Client<std_srvs::srv::Trigger>::SharedPtr clear_depth_history_client_;
+
     std::thread inference_thread_;
     std::thread control_thread_;
     std::thread reset_thread_;
     std::atomic<bool> reset_thread_running_{false};
+    RobotEvent reset_result_;  // Read only after joining the reset worker.
     float policy_transition_duration_ = 0.25f;
     float policy_transition_elapsed_ = 0.25f;
     float dt_ = 0.001f;
@@ -138,11 +186,12 @@ class InferenceNode : public rclcpp::Node {
     enum class SwitchRequestType { None, Play, Return };
     struct SwitchRequest {
         SwitchRequestType type = SwitchRequestType::None;
-        size_t entry_idx = 0;
+        size_t entry_idx = Playback::initial;
+        std::chrono::steady_clock::time_point deadline;
+        bool completed = false;
     };
     std::mutex pending_switch_mutex_;
     SwitchRequest pending_switch_{};
-    std::vector<rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr> services_;
 
     std::mutex target_mutex_, perception_mutex_, interrupt_mutex_, cmd_mutex_, mode_mutex_, control_mutex_;
     std::vector<float> policy_target_q_, target_q_, filtered_q_, interrupt_q_;
@@ -175,12 +224,8 @@ class InferenceNode : public rclcpp::Node {
     const char* start_joint_reset();
     PolicyRuntime& active_policy();
     void apply_policy_settings();
-    void select_entry(size_t index);
-    bool request_switch(SwitchRequestType type);
-    void set_pending_switch(SwitchRequest request) {
-        std::lock_guard<std::mutex> lock(pending_switch_mutex_);
-        pending_switch_ = request;
-    }
+    std::string select_entry(size_t index);
+    std::string request_switch(SwitchRequestType type);
     void process_switch();
 
     struct PlaybackInputs {
@@ -222,6 +267,9 @@ class InferenceNode : public rclcpp::Node {
     void get_root_quat_obs(std::vector<float>& segment);
     void get_latent_obs(std::vector<float>& segment);
 
+    void publish_policy_catalog();
+    void publish_status();
+    void publish_event(const char* operation, RobotEvent event);
     void publish_joint_states(const RobotInterface::JointState& state, sensor_msgs::msg::JointState& msg);
     void publish_action();
     void publish_imu(const RobotInterface::ImuState& state);

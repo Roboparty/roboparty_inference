@@ -2,9 +2,42 @@
 // Copyright (C) 2025-2026 Luo1imasi
 
 #include "inference_node.hpp"
+#include "utils/robot_status.hpp"
 
 #include <functional>
 #include <limits>
+#include <cstring>
+#include <utility>
+
+using namespace std::chrono_literals;
+using roboparty_inference::msg::PolicyCatalog;
+using roboparty_inference::msg::RobotEvent;
+using roboparty_inference::msg::RobotStatus;
+using robot_status::Error;
+using robot_status::failure;
+
+namespace {
+constexpr auto reset_joints = "reset_joints";
+constexpr auto play_selected = "play_selected";
+constexpr auto return_to_initial = "return_to_initial";
+constexpr auto select_policy = "select_policy";
+
+float playback_progress(const Playback::Entry* active, float time, float policy_dt) {
+    size_t frames = 0;
+    float fps = 0.0f;
+    if (active && active->motion) {
+        frames = active->motion->get_num_frames();
+        fps = active->motion->get_fps();
+    } else if (active && active->latent) {
+        frames = active->latent->get_num_frames();
+        fps = 1.0f / policy_dt;
+    } else {
+        return 0.0f;
+    }
+    if (frames <= 1 || !(fps > 0.0f)) return 1.0f;
+    return std::clamp(time * fps / static_cast<float>(frames - 1), 0.0f, 1.0f);
+}
+}  // namespace
 
 void InferenceNode::setup_topics(const std::string& perception_topic, const std::string& live_topic) {
     using std::placeholders::_1;
@@ -32,6 +65,70 @@ void InferenceNode::setup_topics(const std::string& perception_topic, const std:
     action_publisher_ = create_publisher<sensor_msgs::msg::JointState>("/action", qos);
     imu_publisher_ = create_publisher<sensor_msgs::msg::Imu>("/imu", qos);
     joint_state_publisher_ = create_publisher<sensor_msgs::msg::JointState>("/joint_states", qos);
+
+    const auto snapshot = rclcpp::QoS(1).reliable().transient_local();
+    status_publisher_ = create_publisher<RobotStatus>("robot_status", snapshot);
+    catalog_publisher_ = create_publisher<PolicyCatalog>("policy_catalog", snapshot);
+    event_publisher_ = create_publisher<RobotEvent>("robot_events", rclcpp::QoS(32).reliable().transient_local());
+
+    publish_policy_catalog();
+    publish_status();
+
+    // The default callback group serializes reset joins, selection, services and Joy.
+    result_timer_ = create_wall_timer(20ms, [this] { finish_async(); });
+    // Keep the heartbeat and timeout notifications alive during blocking driver calls.
+    status_group_ = create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+    status_timer_ = create_wall_timer(200ms, [this] {
+        try {
+            if (robot_->is_init_ && !reset_thread_running_) robot_->check_motor_faults();
+            last_motor_fault_.clear();
+        } catch (const Error& e) {
+            if (last_motor_fault_ != e.what()) {
+                last_motor_fault_ = e.what();
+                publish_event("motor_feedback", failure(e));
+            }
+        }
+        publish_status();
+    }, status_group_);
+}
+
+void InferenceNode::setup_services() {
+    using Trigger = std_srvs::srv::Trigger;
+    using roboparty_inference::srv::SelectPolicy;
+    select_service_ = create_service<SelectPolicy>(select_policy,
+        [this](std::shared_ptr<SelectPolicy::Request> request, std::shared_ptr<SelectPolicy::Response> response) {
+            const auto result = run_command(Command::SelectPolicy, [this, request] {
+                try {
+                    return select_entry(playback_.entry_index(request->name));
+                } catch (const std::runtime_error& e) {
+                    throw Error(RobotEvent::INVALID_SELECTION, e.what());
+                }
+            });
+            response->code = result.code;
+            response->success = result.code == RobotEvent::OK;
+            response->message = result.message;
+            response->selected_entry = playback_.selection_name(selected_entry_idx_);
+        });
+    const auto bind = [this](Command command, const char* name) {
+        services_.push_back(create_service<Trigger>(name,
+            [this, command](std::shared_ptr<Trigger::Request>, std::shared_ptr<Trigger::Response> response) {
+                const auto result = run_command(command);
+                response->success = result.code == RobotEvent::OK;
+                response->message = result.message;
+            }));
+    };
+    bind(Command::InitMotors, "init_motors");
+    bind(Command::DeinitMotors, "deinit_motors");
+    bind(Command::ResetJoints, reset_joints);
+    bind(Command::StartInference, "start_inference");
+    bind(Command::StopInference, "stop_inference");
+    bind(Command::PlaySelected, play_selected);
+    bind(Command::ReturnToInitial, return_to_initial);
+    bind(Command::SetZeros, "set_zeros");
+    bind(Command::ClearErrors, "clear_errors");
+    bind(Command::RefreshJoints, "refresh_joints");
+    bind(Command::ReadJoints, "read_joints");
+    bind(Command::ReadImu, "read_imu");
 }
 
 void InferenceNode::subs_joy_callback(const std::shared_ptr<sensor_msgs::msg::Joy> msg) {
@@ -47,41 +144,26 @@ void InferenceNode::subs_joy_callback(const std::shared_ptr<sensor_msgs::msg::Jo
         std::lock_guard<std::mutex> lock(cmd_mutex_);
         cmd_vel_ = joy_mapper_.compute_cmd_vel(msg->axes, active_clip_cmd_);
     }
-    const auto run = [this](auto action) {
-        try {
-            const char* message = (this->*action)();
-            RCLCPP_INFO(get_logger(), "%s", message);
-        } catch (const std::exception& e) {
-            RCLCPP_WARN(get_logger(), "%s", e.what());
-        }
-    };
     if (events[JoyAction::ToggleMotors]) {
-        run(robot_->is_init_ ? &InferenceNode::deinit_motors : &InferenceNode::init_motors);
+        run_command(robot_->is_init_ ? Command::DeinitMotors : Command::InitMotors);
     }
-    if (events[JoyAction::ResetJoints]) run(&InferenceNode::start_joint_reset);
+    if (events[JoyAction::ResetJoints]) run_command(Command::ResetJoints);
     if (events[JoyAction::ToggleInference]) {
-        run(is_running_ ? &InferenceNode::stop_inference : &InferenceNode::start_inference);
+        run_command(is_running_ ? Command::StopInference : Command::StartInference);
     }
     const auto count = playback_.size();
-    if (events.selected_entry) select_entry(*events.selected_entry);
-    else if (events[JoyAction::SelectPrev]) select_entry((selected_entry_idx_ + count - 1) % count);
-    else if (events[JoyAction::SelectNext]) select_entry((selected_entry_idx_ + 1) % count);
-
-    if (events[JoyAction::Return]) request_switch(SwitchRequestType::Return);
-    else if (events[JoyAction::Play] && !request_switch(SwitchRequestType::Play)) {
-        RCLCPP_WARN(get_logger(), "Start inference before playing an entry");
+    const size_t current = selected_entry_idx_;
+    auto selection = events.selected_entry;
+    if (!selection && count && events[JoyAction::SelectPrev]) {
+        selection = current == Playback::initial || current == 0 ? count - 1 : current - 1;
+    } else if (!selection && count && events[JoyAction::SelectNext]) {
+        selection = current == Playback::initial ? 0 : (current + 1) % count;
     }
-}
-
-void InferenceNode::select_entry(size_t index) {
-    selected_entry_idx_ = index;
-    RCLCPP_INFO(get_logger(), "Selected %s", playback_.entry(index).name.c_str());
-}
-
-bool InferenceNode::request_switch(SwitchRequestType type) {
-    if (!is_running_ || playback_.size() == 0) return false;
-    set_pending_switch({type, type == SwitchRequestType::Play ? selected_entry_idx_ : 0});
-    return true;
+    if (selection) run_command(Command::SelectPolicy, [this, selection] {
+        return select_entry(*selection);
+    });
+    if (events[JoyAction::Return]) run_command(Command::ReturnToInitial);
+    else if (events[JoyAction::Play]) run_command(Command::PlaySelected);
 }
 
 // [root xyz, root quat wxyz, joints in policy order], root pose in the publisher's world.
@@ -139,36 +221,149 @@ void InferenceNode::subs_joint_ref_callback(const std::shared_ptr<sensor_msgs::m
     has_interrupt_target_ = true;
 }
 
+RobotEvent InferenceNode::run_command(Command command) {
+    switch (command) {
+        case Command::InitMotors: return run_command(command, [this] { return std::string(init_motors()); });
+        case Command::DeinitMotors: return run_command(command, [this] { return std::string(deinit_motors()); });
+        case Command::ResetJoints: return run_command(command, [this] { return std::string(start_joint_reset()); });
+        case Command::StartInference: return run_command(command, [this] { return std::string(start_inference()); });
+        case Command::StopInference: return run_command(command, [this] { return std::string(stop_inference()); });
+        case Command::PlaySelected: return run_command(command, [this] { return request_switch(SwitchRequestType::Play); });
+        case Command::ReturnToInitial: return run_command(command, [this] { return request_switch(SwitchRequestType::Return); });
+        case Command::SetZeros: return run_command(command, [this] {
+            if (!robot_->is_init_ || is_running_ || reset_thread_running_) {
+                throw Error(RobotEvent::INVALID_STATE, "Set zeros requires enabled motors and idle control");
+            }
+            robot_->reset_completed_ = false;
+            robot_->set_zeros();
+            deinit_motors();
+            return std::string("Zero commands sent; power-cycle the motors before use");
+        });
+        case Command::ClearErrors: return run_command(command, [this] {
+            if (reset_thread_running_) throw Error(RobotEvent::BUSY, "Joint reset is in progress");
+            robot_->clear_errors();
+            return std::string("Clear-error commands sent");
+        });
+        case Command::RefreshJoints: return run_command(command, [this] {
+            if (reset_thread_running_) throw Error(RobotEvent::INVALID_STATE, "Joint reset is in progress");
+            robot_->refresh_joints();
+            return std::string("Motors refreshed successfully");
+        });
+        case Command::ReadJoints: return run_command(command, [this] {
+            RobotInterface::JointState state;
+            sensor_msgs::msg::JointState msg;
+            msg.name = joint_state_msg_.name;
+            robot_->read_joints();
+            robot_->copy_joints(state);
+            publish_joint_states(state, msg);
+            return std::string("Joints read successfully");
+        });
+        case Command::ReadImu: return run_command(command, [this] {
+            RobotInterface::ImuState state;
+            robot_->sample_imu(state);
+            publish_imu(state);
+            return std::string("IMU read successfully");
+        });
+        case Command::SelectPolicy:
+            throw Error(RobotEvent::INVALID_STATE, "SelectPolicy requires a policy name");
+    }
+    throw Error(RobotEvent::INTERNAL_ERROR, "Unknown command");
+}
+
+RobotEvent InferenceNode::run_command(Command command, std::function<std::string()> action) {
+    const char* name = nullptr;
+    auto timeout = 3s;
+    bool asynchronous = false;
+    switch (command) {
+        case Command::InitMotors: name = "init_motors"; break;
+        case Command::DeinitMotors: name = "deinit_motors"; break;
+        case Command::ResetJoints: name = reset_joints; asynchronous = true; timeout = 0s; break;
+        case Command::StartInference: name = "start_inference"; break;
+        case Command::StopInference: name = "stop_inference"; break;
+        case Command::SelectPolicy: name = select_policy; break;
+        case Command::PlaySelected: name = play_selected; asynchronous = true; timeout = 0s; break;
+        case Command::ReturnToInitial: name = return_to_initial; asynchronous = true; timeout = 0s; break;
+        case Command::SetZeros: name = "set_zeros"; timeout = 15s; break;
+        case Command::ClearErrors: name = "clear_errors"; break;
+        case Command::RefreshJoints: name = "refresh_joints"; break;
+        case Command::ReadJoints: name = "read_joints"; break;
+        case Command::ReadImu: name = "read_imu"; break;
+    }
+    finish_async();
+    if (timeout > 0s) {
+        std::lock_guard<std::mutex> lock(status_mutex_);
+        command_deadline_ = {name, std::chrono::steady_clock::now() + timeout};
+    }
+    RobotEvent result;
+    try {
+        if (fatal_exit_code_) throw Error(RobotEvent::INVALID_STATE, "Node shutting down after a fatal error");
+        result.message = action();
+        result.outcome = asynchronous ? "started" : "succeeded";
+    } catch (const std::exception& e) {
+        result = failure(e);
+    }
+    // A synchronous command has a final result even when it fails. An
+    // asynchronous command only remains pending when it was accepted.
+    result.final_result = asynchronous ? (result.code != RobotEvent::OK) : true;
+    publish_event(name, result);
+    return result;
+}
+
+void InferenceNode::finish_reset() {
+    if (!reset_thread_.joinable()) return;
+    reset_thread_.join();
+    publish_event(reset_joints, std::move(reset_result_));
+}
+
+void InferenceNode::finish_async() {
+    if (!reset_thread_running_) finish_reset();
+    finish_switch(false);
+}
+
 const char* InferenceNode::init_motors() {
-    if (robot_->is_init_) throw std::runtime_error("Motors are already initialized");
-    if (reset_thread_.joinable()) reset_thread_.join();
+    // Reject a duplicate enable before the driver waits on the active reset.
+    if (robot_->is_init_) throw Error(RobotEvent::INVALID_STATE, "Motors are already initialized");
+    finish_reset();
     robot_->init_motors();
     return "Motors initialized successfully";
 }
 
 const char* InferenceNode::deinit_motors() {
+    if (!robot_->is_init_) throw Error(RobotEvent::INVALID_STATE, "Motors are already deinitialized");
     reset_runtime_state();
     robot_->deinit_motors();
     return "Motors deinitialized successfully";
 }
 
 const char* InferenceNode::start_joint_reset() {
-    if (reset_thread_running_) throw std::runtime_error("Joint reset is already in progress");
-    if (!robot_->is_init_) throw std::runtime_error("Motors are not initialized");
+    if (reset_thread_running_) throw Error(RobotEvent::BUSY, "Joint reset is already in progress");
+    if (!robot_->is_init_) throw Error(RobotEvent::INVALID_STATE, "Motors are not initialized");
+    finish_reset();
     reset_runtime_state();
-    if (reset_thread_.joinable()) reset_thread_.join();
-    reset_thread_running_ = true;
+    robot_->reset_completed_ = false;
+    {
+        std::lock_guard<std::mutex> lock(status_mutex_);
+        reset_deadline_ = {reset_joints, std::chrono::steady_clock::now() + RobotInterface::reset_timeout};
+        reset_thread_running_ = true;
+    }
     try {
         reset_thread_ = std::thread([this]() {
             const auto& base = policies_.front().spec;
+            RobotEvent result;
             try {
                 robot_->reset_joints(base.joint_default_angle, base.kp, base.kd);
-                RCLCPP_INFO(get_logger(), "%s", robot_->is_init_ ? "Motors reset" : "Motor reset interrupted");
+                result.outcome = "succeeded";
+                result.message = "Motors reset";
             } catch (const std::exception& e) {
-                RCLCPP_WARN(get_logger(), "Failed to reset motors: %s", e.what());
+                result = failure(e);
             } catch (...) {
-                RCLCPP_ERROR(get_logger(), "Motor reset failed with an unknown exception");
+                result = failure(RobotEvent::INTERNAL_ERROR, "Unknown reset error");
             }
+            if (!robot_->is_init_) {
+                result = failure(RobotEvent::CANCELLED, "Reset interrupted by deinitialization");
+            }
+            std::lock_guard<std::mutex> lock(status_mutex_);
+            reset_result_ = std::move(result);
             reset_thread_running_ = false;
         });
     } catch (...) {
@@ -178,53 +373,154 @@ const char* InferenceNode::start_joint_reset() {
     return "Joint reset started";
 }
 
-void InferenceNode::setup_services() {
-    using Trigger = std_srvs::srv::Trigger;
-    const auto bind = [this](const char* name, auto action) {
-        services_.push_back(create_service<Trigger>(name,
-            [action](std::shared_ptr<Trigger::Request>, std::shared_ptr<Trigger::Response> response) {
-                try {
-                    response->message = action();
-                    response->success = true;
-                } catch (const std::exception& e) {
-                    response->success = false;
-                    response->message = e.what();
-                }
-            }));
+std::string InferenceNode::select_entry(size_t index) {
+    selected_entry_idx_ = index;
+    return "Selected " + playback_.selection_name(index);
+}
+
+std::string InferenceNode::request_switch(SwitchRequestType type) {
+    if (!is_running_) throw Error(RobotEvent::INVALID_STATE, "Start inference before switching");
+    std::lock_guard<std::mutex> lock(pending_switch_mutex_);
+    if (pending_switch_.type != SwitchRequestType::None) {
+        throw Error(RobotEvent::BUSY, "Another switch is pending");
+    }
+    const size_t index = type == SwitchRequestType::Play ? selected_entry_idx_.load() : Playback::initial;
+    const auto* target = index == Playback::initial ? nullptr : &playback_.entry(index);
+    const auto& name = playback_.selection_name(index);
+    if (!robot_status::can_switch(switch_graph_, playback_.active(), target)) {
+        throw Error(RobotEvent::SWITCH_DENIED, "Cannot switch from " + active_policy().spec.name + " to " + name);
+    }
+    pending_switch_ = {type, index, std::chrono::steady_clock::now() + 1s};
+    return "Queued " + name;
+}
+
+void InferenceNode::finish_switch(bool cancel) {
+    SwitchRequest req;
+    {
+        std::lock_guard<std::mutex> lock(pending_switch_mutex_);
+        if (pending_switch_.type == SwitchRequestType::None) return;
+        if (!cancel && !pending_switch_.completed && std::chrono::steady_clock::now() < pending_switch_.deadline) return;
+        req = std::exchange(pending_switch_, {});
+    }
+    const auto& name = playback_.selection_name(req.entry_idx);
+    RobotEvent result;
+    if (req.completed) {
+        result.outcome = "succeeded";
+        result.message = "Switched to " + name;
+    } else if (cancel) {
+        result = failure(RobotEvent::CANCELLED, "Inference stopped before switching to " + name);
+    } else {
+        result = failure(RobotEvent::TIMEOUT, "Timed out waiting 1 s to switch to " + name);
+    }
+    publish_event(req.type == SwitchRequestType::Play ? play_selected : return_to_initial, std::move(result));
+}
+
+void InferenceNode::report_fatal(const char* operation, const std::exception& error) {
+    is_running_ = false;
+    int expected = 0;
+    if (!fatal_exit_code_.compare_exchange_strong(expected, robot_status::process_exit_code(error))) return;
+    RCLCPP_FATAL(get_logger(), "Exception in %s thread: %s", operation, error.what());
+    try {
+        if (robot_->is_init_) robot_->deinit_motors();
+    } catch (const std::exception& e) {
+        RCLCPP_ERROR(get_logger(), "Emergency deinitialization failed: %s", e.what());
+    }
+    try {
+        publish_event(operation, failure(error));
+        finish_switch(true);
+    } catch (const std::exception& e) {
+        RCLCPP_ERROR(get_logger(), "Unable to publish fatal error: %s", e.what());
+    }
+    rclcpp::shutdown();
+}
+
+void InferenceNode::publish_policy_catalog() {
+    PolicyCatalog catalog;
+    catalog.initial_policy = policies_.front().spec.name;
+    for (size_t i = 0; i < policies_.size(); ++i) {
+        auto& info = catalog.policies.emplace_back();
+        info.name = policies_[i].spec.name;
+        info.model = policies_[i].spec.model;
+        for (size_t j = 0; j < policies_.size(); ++j) {
+            if (switch_graph_[i][j]) info.transitions.push_back(policies_[j].spec.name);
+        }
+    }
+    const auto shortcuts = joy_mapper_.shortcuts();
+    const auto add_entry = [&](size_t index, int policy, const char* kind) {
+        auto& info = catalog.entries.emplace_back();
+        info.name = playback_.selection_name(index);
+        info.policy = policies_[policy].spec.name;
+        info.kind = kind;
+        for (const auto& [keys, target] : shortcuts) {
+            if (target == index) info.shortcuts.push_back(keys);
+        }
     };
-    bind("init_motors", [this] { return init_motors(); });
-    bind("deinit_motors", [this] { return deinit_motors(); });
-    bind("reset_joints", [this] { return start_joint_reset(); });
-    bind("start_inference", [this] { return start_inference(); });
-    bind("stop_inference", [this] { return stop_inference(); });
-    bind("set_zeros", [this] {
-        if (is_running_) throw std::runtime_error("Inference is running, cannot set zeros");
-        robot_->set_zeros();
-        return "Zero commands sent; power-cycle the motors before use";
-    });
-    bind("clear_errors", [this] {
-        robot_->clear_errors();
-        return "Errors cleared successfully";
-    });
-    bind("refresh_joints", [this] {
-        robot_->refresh_joints();
-        return "Motors refreshed successfully";
-    });
-    bind("read_joints", [this] {
-        RobotInterface::JointState state;
-        sensor_msgs::msg::JointState msg;
-        msg.name = joint_state_msg_.name;
-        robot_->read_joints();
-        robot_->copy_joints(state);
-        publish_joint_states(state, msg);
-        return "Joints read successfully";
-    });
-    bind("read_imu", [this] {
-        RobotInterface::ImuState state;
-        robot_->sample_imu(state);
-        publish_imu(state);
-        return "IMU read successfully";
-    });
+    for (size_t i = 0; i < playback_.size(); ++i) {
+        const auto& entry = playback_.entry(i);
+        add_entry(i, entry.policy, robot_status::kind(entry));
+    }
+    if (playback_.has_return_entry()) add_entry(Playback::initial, 0, "return");
+    catalog_publisher_->publish(catalog);
+}
+
+RobotStatus InferenceNode::make_status_locked() {
+    RobotStatus status;
+    status.stamp = now();
+    const bool enabled = robot_->is_init_;
+    status.resetting = enabled && reset_thread_running_;
+    status.state = robot_status::state(enabled, status.resetting, robot_->reset_completed_, is_running_);
+    const Playback::Entry* active = nullptr;
+    {
+        std::lock_guard<std::mutex> pending(pending_switch_mutex_);
+        status.switch_pending = pending_switch_.type != SwitchRequestType::None && !pending_switch_.completed;
+        std::lock_guard<std::mutex> guard(interrupt_mutex_);
+        active = playback_.active();
+        status.active_policy = policies_[active ? active->policy : 0].spec.name;
+        status.playback_progress = playback_progress(active, playback_.time(), policy_dt_);
+        robot_status::fill_playback(status, playback_, switch_graph_, active, selected_entry_idx_);
+    }
+    return status;
+}
+
+void InferenceNode::publish_event(const char* operation, RobotEvent event) {
+    std::lock_guard<std::mutex> lock(status_mutex_);
+    auto status = make_status_locked();
+    event.operation = operation;
+    event.stamp = status.stamp;
+    event.state = status.state;
+    if (command_deadline_.operation &&
+        std::strcmp(command_deadline_.operation, operation) == 0) {
+        command_deadline_ = {};
+    }
+    if (event.code == RobotEvent::OK) RCLCPP_INFO(get_logger(), "%s: %s", operation, event.message.c_str());
+    else RCLCPP_WARN(get_logger(), "%s: %s", operation, event.message.c_str());
+    event_publisher_->publish(event);
+    status_publisher_->publish(status);
+}
+
+void InferenceNode::publish_status() {
+    std::lock_guard<std::mutex> lock(status_mutex_);
+    auto status = make_status_locked();
+    const auto time = std::chrono::steady_clock::now();
+    const auto emit_warning = [&](const char* operation, const char* message) {
+        auto event = failure(RobotEvent::TIMEOUT, message);
+        event.final_result = false;
+        event.operation = operation;
+        event.stamp = status.stamp;
+        event.state = status.state;
+        event_publisher_->publish(event);
+        RCLCPP_WARN(get_logger(), "%s: %s", operation, message);
+    };
+    if (command_deadline_.operation && time >= command_deadline_.at) {
+        emit_warning(command_deadline_.operation, "Operation deadline exceeded, result pending");
+        command_deadline_.operation = nullptr;
+    }
+    if (reset_thread_running_ && reset_deadline_.operation &&
+        time >= reset_deadline_.at) {
+        emit_warning(reset_deadline_.operation, "Reset still pending after 8 s");
+        reset_deadline_.operation = nullptr;
+    }
+    status_publisher_->publish(status);
 }
 
 void InferenceNode::publish_joint_states(const RobotInterface::JointState& state, sensor_msgs::msg::JointState& msg) {

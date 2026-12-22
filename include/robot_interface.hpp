@@ -4,10 +4,13 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
+#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 #include <Eigen/Geometry>
 #include "utils/close_chain_mapping.hpp"
@@ -17,12 +20,18 @@
 
 class RobotInterface {
    public:
+    // Hardware errors also reach the Python SDK, so keep this independent of ROS.
+    struct Error : std::runtime_error {
+        static constexpr uint16_t INVALID_STATE = 1, TIMEOUT = 6, MOTOR_OFFLINE = 10, MOTOR_FAULT = 11;
+        Error(uint16_t code, const std::string& message, std::vector<std::string> joints = {})
+            : std::runtime_error(message), code(code), joints(std::move(joints)) {}
+        uint16_t code;
+        std::vector<std::string> joints;  // One-based URDF names, as in /joint_states.
+    };
+    static constexpr auto reset_timeout = std::chrono::seconds(8);
+
     RobotInterface(const std::string& config_file, double control_dt = 0.001);
-    ~RobotInterface() {
-        if (is_init_.load()) {
-            deinit_motors();
-        }
-    }
+    ~RobotInterface();
 
     void apply_action(const std::vector<float>& p,
                       const std::vector<float>& v,
@@ -35,6 +44,7 @@ class RobotInterface {
                       const std::vector<float>& kp, const std::vector<float>& kd);
     void set_zeros();
     void clear_errors();
+    void check_motor_faults() const;
     struct JointState {
         std::vector<float> position, velocity, effort;
     };
@@ -55,21 +65,21 @@ class RobotInterface {
     void refresh_joints();
     std::vector<float> get_joint_q() {
         if (!is_init_.load()) {
-            throw std::runtime_error("Motors are not initialized");
+            throw Error(Error::INVALID_STATE, "Motors are not initialized");
         }
         std::unique_lock<std::mutex> lock(joint_mutex_);
         return joint_q_;
     }
     std::vector<float> get_joint_vel() {
         if (!is_init_.load()) {
-            throw std::runtime_error("Motors are not initialized");
+            throw Error(Error::INVALID_STATE, "Motors are not initialized");
         }
         std::unique_lock<std::mutex> lock(joint_mutex_);
         return joint_vel_;
     }
     std::vector<float> get_joint_tau() {
         if (!is_init_.load()) {
-            throw std::runtime_error("Motors are not initialized");
+            throw Error(Error::INVALID_STATE, "Motors are not initialized");
         }
         std::unique_lock<std::mutex> lock(joint_mutex_);
         return joint_tau_;
@@ -125,12 +135,21 @@ class RobotInterface {
             [this, &cmd_func](size_t bus) {
                 for (size_t idx = motor_bus_offsets_[bus];
                      idx < motor_bus_offsets_[bus + 1]; ++idx) {
-                    cmd_func(motors_[idx], static_cast<int>(idx));
+                    try {
+                        cmd_func(motors_[idx], static_cast<int>(idx));
+                    } catch (const std::exception& error) {
+                        throw Error(Error::MOTOR_FAULT, motor_label(idx) + ": " + error.what(), {joint_name(idx)});
+                    } catch (...) {
+                        throw Error(Error::MOTOR_FAULT, motor_label(idx) + ": unknown driver error", {joint_name(idx)});
+                    }
                 }
             });
     }
     void read_motor_feedback_locked();
-    void throw_if_motors_offline() const;
+    std::string joint_name(size_t idx) const;
+    std::string motor_label(size_t idx) const;
+    void check_motor_feedback(int offline_threshold, bool check_faults) const;
+    void disable_all_motors();
     void motors_mit_cmd();
     void forward_close_chain();
 };

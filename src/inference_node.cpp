@@ -2,8 +2,10 @@
 // Copyright (C) 2025-2026 Luo1imasi
 
 #include "inference_node.hpp"
+#include "utils/robot_status.hpp"
 
 #include <sys/mman.h>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <utility>
@@ -81,22 +83,35 @@ InferenceNode::InferenceNode() : Node("inference_node") {
     setup_services();
     RCLCPP_INFO(get_logger(), "Robot %s, config %s, initial policy %s, %zu entries",
                 robot_name.c_str(), policy_config.c_str(), policies_.front().spec.name.c_str(), playback_.size());
-    inference_thread_ = std::thread(&InferenceNode::inference, this, inference_period);
-    control_thread_ = std::thread(&InferenceNode::control, this, control_period);
+    try {
+        inference_thread_ = std::thread(&InferenceNode::inference, this, inference_period);
+        control_thread_ = std::thread(&InferenceNode::control, this, control_period);
+    } catch (...) {
+        shutdown();
+        throw;
+    }
 }
 
 InferenceNode::~InferenceNode() {
+    shutdown();
+}
+
+int InferenceNode::shutdown() {
     is_running_.store(false);
+    rclcpp::shutdown();
     if (robot_->is_init_.load()) {
         try {
             robot_->deinit_motors();
         } catch (const std::exception& e) {
+            int expected = 0;
+            fatal_exit_code_.compare_exchange_strong(expected, robot_status::process_exit_code(e));
             RCLCPP_ERROR(get_logger(), "Failed to deinitialize motors during shutdown: %s", e.what());
         }
     }
     if (reset_thread_.joinable()) reset_thread_.join();
     if (inference_thread_.joinable()) inference_thread_.join();
     if (control_thread_.joinable()) control_thread_.join();
+    return fatal_exit_code_.load();
 }
 
 void InferenceNode::setup_policy(int index, const std::string& motion_dir, const std::string& latent_dir,
@@ -147,6 +162,7 @@ void InferenceNode::setup_policy(int index, const std::string& motion_dir, const
     if (index > 0 && playback_.size() == first_entry) {
         playback_.add({spec.name, index, nullptr, nullptr});
     }
+    playback_.add_policy(spec.name, first_entry);
 }
 
 void InferenceNode::setup_model(ModelContext& ctx, const std::string& model_path, int input_size) {
@@ -201,7 +217,7 @@ void InferenceNode::setup_model(ModelContext& ctx, const std::string& model_path
 
 void InferenceNode::reset_runtime_state() {
     is_running_.store(false);
-    set_pending_switch({});
+    finish_switch(true);
     std::unique_lock<std::mutex> mode_lock(mode_mutex_);
     std::unique_lock<std::mutex> control_lock(control_mutex_);
     const PolicySpec& base = policies_[0].spec;
@@ -237,7 +253,7 @@ void InferenceNode::reset_runtime_state() {
     // Other policies reset their reference when activated.
     if (auto& generator = active_policy().reference_generator) generator->reset();
     clear_obs_history();
-    selected_entry_idx_ = 0;
+    selected_entry_idx_ = playback_.size() ? 0 : Playback::initial;
     // Back to each policy's first motion and latent: earlier entries are applied last.
     for (size_t i = playback_.size(); i-- > 0;) {
         use_entry_files(playback_.entry(i));
@@ -246,10 +262,10 @@ void InferenceNode::reset_runtime_state() {
 }
 
 const char* InferenceNode::start_inference() {
-    if (is_running_) throw std::runtime_error("Inference is already running");
-    if (!robot_->is_init_) throw std::runtime_error("Motors are not initialized, cannot start inference");
+    if (is_running_) throw robot_status::Error(RobotEvent::INVALID_STATE, "Inference is already running");
+    if (!robot_->is_init_) throw robot_status::Error(RobotEvent::INVALID_STATE, "Motors are not initialized, cannot start inference");
     if (reset_thread_running_ || !robot_->reset_completed_) {
-        throw std::runtime_error("Complete motor reset before starting inference");
+        throw robot_status::Error(RobotEvent::INVALID_STATE, "Complete motor reset before starting inference");
     }
     // The robot may have turned while paused. Realign on the next reference step.
     std::lock_guard<std::mutex> lock(mode_mutex_);
@@ -259,8 +275,8 @@ const char* InferenceNode::start_inference() {
 }
 
 const char* InferenceNode::stop_inference() {
-    if (!is_running_.exchange(false)) throw std::runtime_error("Inference is already stopped");
-    set_pending_switch({});
+    if (!is_running_.exchange(false)) throw robot_status::Error(RobotEvent::INVALID_STATE, "Inference is already stopped");
+    finish_switch(true);
     return "Inference stopped";
 }
 
@@ -284,30 +300,13 @@ InferenceNode::PolicyRuntime& InferenceNode::active_policy() {
 
 // Caller holds mode_mutex_.
 void InferenceNode::process_switch() {
-    SwitchRequest req;
-    {
-        std::lock_guard<std::mutex> lock(pending_switch_mutex_);
-        req = std::exchange(pending_switch_, {});
-    }
-    if (req.type == SwitchRequestType::None) return;
-    const auto* active = playback_.active();
-    const Playback::Entry* entry = nullptr;
-    if (req.type == SwitchRequestType::Play) {
-        entry = &playback_.entry(req.entry_idx);
-        // Only file-backed entries can be replayed.
-        if (entry == active && !entry->motion && !entry->latent) return;
-    } else if (!active) {
-        return;
-    }
-
-    const int from = playback_.policy_index();
-    const int target = entry ? entry->policy : 0;
-    const bool policy_changed = from != target;
-    if (policy_changed && !switch_graph_[from][target]) {
-        RCLCPP_WARN(get_logger(), "Cannot switch directly from %s to %s",
-                    active_policy().spec.name.c_str(), policies_[target].spec.name.c_str());
-        return;
-    }
+    // The executor validates and reports switches. Only this thread applies them.
+    std::lock_guard<std::mutex> switch_lock(pending_switch_mutex_);
+    auto& req = pending_switch_;
+    if (req.type == SwitchRequestType::None || req.completed ||
+        std::chrono::steady_clock::now() >= req.deadline) return;
+    const auto* entry = req.entry_idx == Playback::initial ? nullptr : &playback_.entry(req.entry_idx);
+    const bool policy_changed = playback_.policy_index() != (entry ? entry->policy : 0);
     {
         std::lock_guard<std::mutex> lock(interrupt_mutex_);
         has_interrupt_target_ = false;
@@ -317,8 +316,7 @@ void InferenceNode::process_switch() {
     if (entry) use_entry_files(*entry);
     clear_obs_history(true);
     if (policy_changed) apply_policy_settings();
-    RCLCPP_INFO(get_logger(), "Policy %s, entry %s", active_policy().spec.name.c_str(),
-                entry ? entry->name.c_str() : "idle");
+    req.completed = true;
 }
 
 // Caller holds mode_mutex_. Only policy changes update controller settings.
@@ -381,12 +379,15 @@ void InferenceNode::sample_robot_state(const PolicySpec& spec) {
     const auto& q = imu_.quat;
     gravity_b_ = Eigen::Quaternionf(q[0], q[1], q[2], q[3]).inverse() * -Eigen::Vector3f::UnitZ();
     if (gravity_b_.z() > spec.gravity_z_upper) {
-        throw std::runtime_error("Robot fell down");
+        throw robot_status::Error(RobotEvent::FALL, "Robot fell down, gravity_z=" + std::to_string(gravity_b_.z()));
     }
     const auto& limits = spec.joint_limits;
     for (size_t i = 0; i < limits.size() / 2; ++i) {
         if (joints_.position[i] < limits[i * 2] || joints_.position[i] > limits[i * 2 + 1]) {
-            throw std::runtime_error("Joint " + std::to_string(i + 1) + " out of limit");
+            const auto& name = joint_state_msg_.name[i];
+            throw robot_status::Error(RobotEvent::JOINT_LIMIT,
+                             name + " position " + std::to_string(joints_.position[i]) + " outside [" +
+                             std::to_string(limits[i * 2]) + ", " + std::to_string(limits[i * 2 + 1]) + "]", {name});
         }
     }
 }
@@ -454,16 +455,17 @@ bool InferenceNode::setup_thread(const char* name, const char* cpu_env, int cpu,
     CPU_ZERO(&cpuset);
     CPU_SET(cpu, &cpuset);
     int error = pthread_setaffinity_np(pthread_self(), sizeof(cpuset), &cpuset);
+    std::string message;
     if (error != 0) {
-        RCLCPP_ERROR(get_logger(), "%s CPU%d affinity failed: %s", cpu_env, cpu, std::strerror(error));
+        message = std::string(cpu_env) + " CPU" + std::to_string(cpu) + " affinity failed: " + std::strerror(error);
     } else {
         sched_param sp{};
         sp.sched_priority = priority;
         error = pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp);
         if (error == 0) return true;
-        RCLCPP_FATAL(get_logger(), "Failed to set realtime priority for %s thread: %s", name, std::strerror(error));
+        message = std::string("Failed to set realtime priority for ") + name + ": " + std::strerror(error);
     }
-    rclcpp::shutdown();
+    report_fatal(name, std::runtime_error(message));
     return false;
 }
 
@@ -475,8 +477,7 @@ void InferenceNode::control(std::chrono::microseconds period) {
         try {
             apply_action();
         } catch (const std::exception& e) {
-            RCLCPP_FATAL(this->get_logger(), "Exception in control thread: %s", e.what());
-            rclcpp::shutdown();
+            report_fatal("control", e);
             return;
         }
         wait_for_next_period(next_release, period, std::chrono::steady_clock::now());
@@ -494,9 +495,7 @@ void InferenceNode::inference(std::chrono::microseconds period) {
         try {
             infer_once();
         } catch (const std::exception& e) {
-            is_running_.store(false);
-            RCLCPP_FATAL(get_logger(), "Exception in inference thread: %s", e.what());
-            rclcpp::shutdown();
+            report_fatal("inference", e);
             return;
         }
 
@@ -525,8 +524,12 @@ void InferenceNode::infer_once() {
 
     policy.ctx.run();
     const auto& actions = policy.ctx.output_buffer;
-    if (!std::all_of(actions.begin(), actions.end(), [](float a) { return std::isfinite(a); })) {
-        throw std::runtime_error("Policy produced a non-finite action");
+    for (size_t i = 0; i < actions.size(); ++i) {
+        if (!std::isfinite(actions[i])) {
+            const auto& name = joint_state_msg_.name[spec.usd2urdf[i]];
+            throw robot_status::Error(RobotEvent::INVALID_ACTION, spec.name + " produced a non-finite action for " + name,
+                             {name});
+        }
     }
 
     {
@@ -546,21 +549,28 @@ void InferenceNode::infer_once() {
 }
 
 int main(int argc, char **argv) {
-    rclcpp::init(argc, argv);
-    if (mlockall(MCL_CURRENT | MCL_FUTURE) == -1) {
-        RCLCPP_WARN(rclcpp::get_logger("main"), "mlockall failed.");
-    }
-    pthread_setname_np(pthread_self(), "main");
     std::shared_ptr<InferenceNode> node;
+    int exit_code = 0;
     try {
+        rclcpp::init(argc, argv);
+        if (mlockall(MCL_CURRENT | MCL_FUTURE) == -1) {
+            RCLCPP_WARN(rclcpp::get_logger("main"), "mlockall failed.");
+        }
+        pthread_setname_np(pthread_self(), "main");
         node = std::make_shared<InferenceNode>();
         rclcpp::executors::MultiThreadedExecutor executor(rclcpp::ExecutorOptions(), 2);
         executor.add_node(node);
         executor.spin();
     } catch (const std::exception &e) {
-        RCLCPP_FATAL(rclcpp::get_logger("main"), "Exception caught: %s", e.what());
+        exit_code = robot_status::process_exit_code(e);
+        std::fprintf(stderr, "inference_node: %s\n", e.what());
     }
-    rclcpp::shutdown();
+    if (node) {
+        const int node_exit_code = node->shutdown();
+        if (node_exit_code) exit_code = node_exit_code;
+    } else {
+        rclcpp::shutdown();
+    }
     node.reset();
-    return 0;
+    return exit_code;
 }

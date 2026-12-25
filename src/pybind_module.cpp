@@ -22,6 +22,8 @@ PYBIND11_MODULE(robot_py, m) {
         .def("reset_joints", &RobotInterface::reset_joints, py::arg("joint_default_angle"),
              py::arg("kp"), py::arg("kd"),
              py::call_guard<py::gil_scoped_release>())
+        .def("sync_joints", &RobotInterface::sync_joints,
+             py::call_guard<py::gil_scoped_release>())
         .def("set_zeros", &RobotInterface::set_zeros)
         .def("clear_errors", &RobotInterface::clear_errors)
         .def("read_joints", &RobotInterface::read_joints)

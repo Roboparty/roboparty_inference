@@ -51,6 +51,7 @@ struct PolicySpec {
     float gamma = 0.8f;
     int window_size = 1;
     bool use_depth = false;
+    bool require_reset = true;
 
     std::vector<int> reference_steps;
     std::optional<float> stand_height;
@@ -121,7 +122,7 @@ inline bool is_known_policy_key(std::string_view key) {
         "clip_observations", "clip_actions", "action_rescale", "action_scale",
         "usd2urdf", "clip_cmd", "joint_default_angle", "joint_limits",
         "kp", "kd", "gravity_z_upper",
-        "gamma", "window_size", "use_depth", "perception_obs_topic",
+        "gamma", "window_size", "use_depth", "require_reset", "perception_obs_topic",
         "reference_steps", "stand_height", "transition_steps",
         "live_reference_topic", "live_reference_timeout",
     };
@@ -278,6 +279,7 @@ inline void append_policy(PolicyConfig& out, const YAML::Node& params,
     read("gamma", spec.gamma);
     read("window_size", spec.window_size);
     read("use_depth", spec.use_depth);
+    read("require_reset", spec.require_reset);
     if (auto topic = read_value<std::string>(params, "perception_obs_topic", ctx)) {
         if (out.perception_obs_topic && out.perception_obs_topic != topic) {
             throw std::runtime_error(ctx + ": conflicting perception_obs_topic '" + *topic +

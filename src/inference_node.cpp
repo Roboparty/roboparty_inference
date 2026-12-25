@@ -199,23 +199,24 @@ void InferenceNode::setup_model(ModelContext& ctx, const std::string& model_path
     ctx.run();
 }
 
-void InferenceNode::reset_runtime_state() {
+void InferenceNode::reset_runtime_state(bool keep_active_entry) {
     is_running_.store(false);
     set_pending_switch({});
     std::unique_lock<std::mutex> mode_lock(mode_mutex_);
     std::unique_lock<std::mutex> control_lock(control_mutex_);
-    const PolicySpec& base = policies_[0].spec;
     {
         std::lock_guard<std::mutex> lock(interrupt_mutex_);
-        playback_.stop();
+        if (keep_active_entry) playback_.rewind();
+        else playback_.stop();
         has_interrupt_target_ = false;
-        const auto& angles = base.joint_default_angle;
+        const auto& angles = active_policy().spec.joint_default_angle;
         std::copy(angles.end() - interrupt_q_.size(), angles.end(), interrupt_q_.begin());
     }
+    const PolicySpec& spec = active_policy().spec;
     {
         std::unique_lock<std::mutex> lock(cmd_mutex_);
         cmd_vel_.fill(0.0f);
-        active_clip_cmd_ = base.clip_cmd;
+        active_clip_cmd_ = spec.clip_cmd;
     }
     {
         std::unique_lock<std::mutex> lock(perception_mutex_);
@@ -224,11 +225,11 @@ void InferenceNode::reset_runtime_state() {
     {
         std::unique_lock<std::mutex> lock(target_mutex_);
         policy_transition_elapsed_ = policy_transition_duration_;
-        control_spec_ = &base;
-        active_kp_ = base.kp;
-        active_kd_ = base.kd;
+        control_spec_ = &spec;
+        active_kp_ = spec.kp;
+        active_kd_ = spec.kd;
         for (int i = 0; i < joint_num_; i++) {
-            const float q0 = static_cast<float>(base.joint_default_angle[i]);
+            const float q0 = static_cast<float>(spec.joint_default_angle[i]);
             target_q_[i] = q0;
             filtered_q_[i] = q0;
             policy_target_q_[i] = q0;
@@ -237,22 +238,38 @@ void InferenceNode::reset_runtime_state() {
     // Other policies reset their reference when activated.
     if (auto& generator = active_policy().reference_generator) generator->reset();
     clear_obs_history();
-    selected_entry_idx_ = 0;
-    // Back to each policy's first motion and latent: earlier entries are applied last.
-    for (size_t i = playback_.size(); i-- > 0;) {
-        use_entry_files(playback_.entry(i));
+    if (!keep_active_entry) {
+        selected_entry_idx_ = 0;
+        // Back to each policy's first motion and latent: earlier entries are applied last.
+        for (size_t i = playback_.size(); i-- > 0;) {
+            use_entry_files(playback_.entry(i));
+        }
     }
     request_depth_history_reset();
 }
 
 const char* InferenceNode::start_inference() {
-    if (is_running_) throw std::runtime_error("Inference is already running");
     if (!robot_->is_init_) throw std::runtime_error("Motors are not initialized, cannot start inference");
-    if (reset_thread_running_ || !robot_->reset_completed_) {
+
+    std::lock_guard<std::mutex> mode_lock(mode_mutex_);
+    std::lock_guard<std::mutex> control_lock(control_mutex_);
+    if (is_running_) throw std::runtime_error("Inference is already running");
+    const auto& spec = active_policy().spec;
+    const auto ready = robot_->ready_state_.load();
+    if (spec.require_reset && (reset_thread_running_ || ready != RobotInterface::ReadyState::Reset)) {
         throw std::runtime_error("Complete motor reset before starting inference");
     }
+    if (reset_thread_running_ || ready == RobotInterface::ReadyState::None) {
+        throw std::runtime_error("Sync sensors with reset_joints before starting inference");
+    }
+    sample_robot_state(spec);
+    {
+        std::lock_guard<std::mutex> lock(target_mutex_);
+        target_q_ = joints_.position;
+        filtered_q_ = joints_.position;
+        if (!spec.require_reset) policy_target_q_ = joints_.position;
+    }
     // The robot may have turned while paused. Realign on the next reference step.
-    std::lock_guard<std::mutex> lock(mode_mutex_);
     if (auto& generator = active_policy().reference_generator) generator->realign();
     is_running_.store(true);
     return "Inference started";
@@ -303,10 +320,20 @@ void InferenceNode::process_switch() {
     const int from = playback_.policy_index();
     const int target = entry ? entry->policy : 0;
     const bool policy_changed = from != target;
-    if (policy_changed && !switch_graph_[from][target]) {
-        RCLCPP_WARN(get_logger(), "Cannot switch directly from %s to %s",
-                    active_policy().spec.name.c_str(), policies_[target].spec.name.c_str());
-        return;
+    const bool running = is_running_.load();
+    if (policy_changed && running) {
+        if (!switch_graph_[from][target]) {
+            RCLCPP_WARN(get_logger(), "Cannot switch directly from %s to %s",
+                        active_policy().spec.name.c_str(), policies_[target].spec.name.c_str());
+            return;
+        }
+        try {
+            validate_robot_state(policies_[target].spec);
+        } catch (const std::exception& e) {
+            RCLCPP_WARN(get_logger(), "Cannot switch to %s: %s",
+                        policies_[target].spec.name.c_str(), e.what());
+            return;
+        }
     }
     {
         std::lock_guard<std::mutex> lock(interrupt_mutex_);
@@ -315,8 +342,13 @@ void InferenceNode::process_switch() {
         else playback_.stop();
     }
     if (entry) use_entry_files(*entry);
-    clear_obs_history(true);
-    if (policy_changed) apply_policy_settings();
+    clear_obs_history(running);
+    if (policy_changed) {
+        apply_policy_settings();
+        if (running && policies_[target].spec.require_reset) {
+            robot_->mark_reset_completed();
+        }
+    }
     RCLCPP_INFO(get_logger(), "Policy %s, entry %s", active_policy().spec.name.c_str(),
                 entry ? entry->name.c_str() : "idle");
 }
@@ -344,10 +376,14 @@ void InferenceNode::apply_policy_settings() {
         std::unique_lock<std::mutex> target_lock(target_mutex_);
         target_q_ = filtered_q_;
         control_spec_ = &spec;
-        if (policy_transition_duration_ > 0.0f) {
+        if (policy_transition_duration_ > 0.0f && is_running_.load()) {
             transition_start_kp_ = active_kp_;
             transition_start_kd_ = active_kd_;
             policy_transition_elapsed_ = 0.0f;
+        } else {
+            active_kp_ = spec.kp;
+            active_kd_ = spec.kd;
+            policy_transition_elapsed_ = policy_transition_duration_;
         }
     }
 }
@@ -375,20 +411,24 @@ void InferenceNode::initialize_runtime_state() {
     perception_obs_buffer_.resize(perception_obs_num_);
 }
 
+void InferenceNode::validate_robot_state(const PolicySpec& spec) const {
+    if (!(gravity_b_.z() <= spec.gravity_z_upper)) {
+        throw std::runtime_error("Robot fell down");
+    }
+    const auto& limits = spec.joint_limits;
+    for (size_t i = 0; i < limits.size() / 2; ++i) {
+        if (!(joints_.position[i] >= limits[i * 2] && joints_.position[i] <= limits[i * 2 + 1])) {
+            throw std::runtime_error("Joint " + std::to_string(i + 1) + " out of limit");
+        }
+    }
+}
+
 void InferenceNode::sample_robot_state(const PolicySpec& spec) {
     robot_->sample_imu(imu_);
     robot_->copy_joints(joints_);
     const auto& q = imu_.quat;
     gravity_b_ = Eigen::Quaternionf(q[0], q[1], q[2], q[3]).inverse() * -Eigen::Vector3f::UnitZ();
-    if (gravity_b_.z() > spec.gravity_z_upper) {
-        throw std::runtime_error("Robot fell down");
-    }
-    const auto& limits = spec.joint_limits;
-    for (size_t i = 0; i < limits.size() / 2; ++i) {
-        if (joints_.position[i] < limits[i * 2] || joints_.position[i] > limits[i * 2 + 1]) {
-            throw std::runtime_error("Joint " + std::to_string(i + 1) + " out of limit");
-        }
-    }
+    validate_robot_state(spec);
 }
 
 void InferenceNode::apply_interrupt() {

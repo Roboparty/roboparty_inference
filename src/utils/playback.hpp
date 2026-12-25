@@ -55,6 +55,9 @@ public:
         time_ = 0;
         ++generation_;
     }
+    void rewind() {
+        if (active()) start(active_);
+    }
     void stop() { active_ = inactive; time_ = 0; }
     void advance(float dt) { if (active()) time_ += dt; }
     float time() const { return static_cast<float>(time_); }

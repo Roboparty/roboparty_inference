@@ -177,10 +177,10 @@ private:
     // In JoyAction order.
     static constexpr std::array<ActionSpec, kActionCount> kActions{{
         {"toggle_motors", "X", "使能或失能电机"},
-        {"reset_joints", "A", "复位关节"},
+        {"reset_joints", "A", "复位关节或同步传感器"},
         {"toggle_inference", "B", "开始或暂停推理"},
         {"toggle_joy_control", "Y", "切换手柄和 /cmd_vel 速度控制"},
-        {"play", "LB", "推理时启动选中项"},
+        {"play", "LB", "激活或播放选中项"},
         {"return", "RB", "返回基础策略并停止播放"},
         {"select_prev", "DPAD_X+", "选择上一项"},
         {"select_next", "DPAD_X-", "选择下一项"},

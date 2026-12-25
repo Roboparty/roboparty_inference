@@ -304,7 +304,7 @@ void RobotInterface::reset_joints(std::vector<double> joint_default_angle,
     constexpr int reset_steps = reset_duration_ms / reset_period_ms;
     const auto reset_period = std::chrono::milliseconds(reset_period_ms);
 
-    reset_completed_.store(false);
+    ready_state_.store(ReadyState::None);
     if (!control_started_) {
         refresh_joints_impl();
     } else {
@@ -368,7 +368,31 @@ void RobotInterface::reset_joints(std::vector<double> joint_default_angle,
     read_joints();
     std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
     if (is_init_.load()) {
-        reset_completed_.store(true);
+        ready_state_.store(ReadyState::Reset);
+    }
+}
+
+void RobotInterface::sync_joints() {
+    std::unique_lock<std::mutex> reset_lock(reset_mutex_, std::try_to_lock);
+    if (!reset_lock.owns_lock()) {
+        throw std::runtime_error("Joint reset is already in progress");
+    }
+    std::unique_lock<std::mutex> command_lock(command_mutex_);
+    if (!control_started_) {
+        refresh_joints_impl();
+    } else {
+        read_joints();
+    }
+    std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
+    if (is_init_.load() && ready_state_.load() == ReadyState::None) {
+        ready_state_.store(ReadyState::Synced);
+    }
+}
+
+void RobotInterface::mark_reset_completed() {
+    std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
+    if (is_init_.load()) {
+        ready_state_.store(ReadyState::Reset);
     }
 }
 
@@ -378,6 +402,10 @@ void RobotInterface::refresh_joints() {
         throw std::runtime_error("Motor refresh is only allowed before control starts");
     }
     refresh_joints_impl();
+    std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
+    if (is_init_.load() && ready_state_.load() == ReadyState::None) {
+        ready_state_.store(ReadyState::Synced);
+    }
 }
 
 void RobotInterface::refresh_joints_impl() {
@@ -435,7 +463,7 @@ void RobotInterface::init_motors() {
         motor->init_motor();
     });
     control_started_ = false;
-    reset_completed_.store(false);
+    ready_state_.store(ReadyState::None);
     is_init_.store(true);
 }
 
@@ -444,7 +472,7 @@ void RobotInterface::deinit_motors() {
     if (!is_init_.exchange(false)) {
         throw std::runtime_error("Motors are already deinitialized");
     }
-    reset_completed_.store(false);
+    ready_state_.store(ReadyState::None);
     exec_motors_parallel([](std::shared_ptr<MotorDriver>& motor, int) {
         motor->deinit_motor();
     });

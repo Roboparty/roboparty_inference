@@ -168,6 +168,7 @@ class InferenceNode : public rclcpp::Node {
     void control(std::chrono::microseconds period);
     bool setup_thread(const char* name, const char* cpu_env, int cpu, int priority);
     void apply_action();
+    void validate_robot_state(const PolicySpec& spec) const;
     void sample_robot_state(const PolicySpec& spec);
     void apply_interrupt();
     const char* init_motors();
@@ -193,7 +194,7 @@ class InferenceNode : public rclcpp::Node {
     void setup_model(ModelContext& ctx, const std::string& model_path, int input_size);
 
     void initialize_runtime_state();
-    void reset_runtime_state();
+    void reset_runtime_state(bool keep_active_entry = false);
     void request_depth_history_reset();
     const char* start_inference();
     const char* stop_inference();

@@ -24,6 +24,8 @@ class RobotInterface {
         }
     }
 
+    enum class ReadyState { None, Synced, Reset };
+
     void apply_action(const std::vector<float>& p,
                       const std::vector<float>& v,
                       const std::vector<float>& kp,
@@ -33,6 +35,8 @@ class RobotInterface {
     void deinit_motors();
     void reset_joints(std::vector<double> joint_default_angle,
                       const std::vector<float>& kp, const std::vector<float>& kd);
+    void sync_joints();
+    void mark_reset_completed();
     void set_zeros();
     void clear_errors();
     struct JointState {
@@ -90,7 +94,7 @@ class RobotInterface {
     }
 
     std::atomic<bool> is_init_{false};
-    std::atomic<bool> reset_completed_{false};
+    std::atomic<ReadyState> ready_state_{ReadyState::None};
 
    private:
     std::vector<int> motor_id_, motor_sign_, close_chain_motor_idx_;

@@ -67,9 +67,9 @@ void InferenceNode::subs_joy_callback(const std::shared_ptr<sensor_msgs::msg::Jo
     else if (events[JoyAction::SelectPrev]) select_entry((selected_entry_idx_ + count - 1) % count);
     else if (events[JoyAction::SelectNext]) select_entry((selected_entry_idx_ + 1) % count);
 
-    if (events[JoyAction::Return]) request_switch(SwitchRequestType::Return);
-    else if (events[JoyAction::Play] && !request_switch(SwitchRequestType::Play)) {
-        RCLCPP_WARN(get_logger(), "Start inference before playing an entry");
+    if (count > 0 && (events[JoyAction::Return] || events[JoyAction::Play]) &&
+        !request_switch(events[JoyAction::Return] ? SwitchRequestType::Return : SwitchRequestType::Play)) {
+        RCLCPP_WARN(get_logger(), "Wait for joint reset to finish before switching");
     }
 }
 
@@ -79,8 +79,10 @@ void InferenceNode::select_entry(size_t index) {
 }
 
 bool InferenceNode::request_switch(SwitchRequestType type) {
-    if (!is_running_ || playback_.size() == 0) return false;
+    if (playback_.size() == 0 || reset_thread_running_) return false;
+    std::lock_guard<std::mutex> lock(mode_mutex_);
     set_pending_switch({type, type == SwitchRequestType::Play ? selected_entry_idx_ : 0});
+    if (!is_running_) process_switch();
     return true;
 }
 
@@ -155,19 +157,28 @@ const char* InferenceNode::deinit_motors() {
 const char* InferenceNode::start_joint_reset() {
     if (reset_thread_running_) throw std::runtime_error("Joint reset is already in progress");
     if (!robot_->is_init_) throw std::runtime_error("Motors are not initialized");
-    reset_runtime_state();
+    reset_runtime_state(true);
     if (reset_thread_.joinable()) reset_thread_.join();
+    const PolicySpec* spec = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(mode_mutex_);
+        spec = &active_policy().spec;
+    }
     reset_thread_running_ = true;
     try {
-        reset_thread_ = std::thread([this]() {
-            const auto& base = policies_.front().spec;
+        reset_thread_ = std::thread([this, spec]() {
+            const char* op = spec->require_reset ? "Motor reset" : "Sensor sync";
             try {
-                robot_->reset_joints(base.joint_default_angle, base.kp, base.kd);
-                RCLCPP_INFO(get_logger(), "%s", robot_->is_init_ ? "Motors reset" : "Motor reset interrupted");
+                if (spec->require_reset) {
+                    robot_->reset_joints(spec->joint_default_angle, spec->kp, spec->kd);
+                } else {
+                    robot_->sync_joints();
+                }
+                RCLCPP_INFO(get_logger(), "%s %s", op, robot_->is_init_ ? "completed" : "interrupted");
             } catch (const std::exception& e) {
-                RCLCPP_WARN(get_logger(), "Failed to reset motors: %s", e.what());
+                RCLCPP_WARN(get_logger(), "%s failed: %s", op, e.what());
             } catch (...) {
-                RCLCPP_ERROR(get_logger(), "Motor reset failed with an unknown exception");
+                RCLCPP_ERROR(get_logger(), "%s failed with an unknown exception", op);
             }
             reset_thread_running_ = false;
         });
@@ -175,7 +186,7 @@ const char* InferenceNode::start_joint_reset() {
         reset_thread_running_ = false;
         throw;
     }
-    return "Joint reset started";
+    return spec->require_reset ? "Joint reset started" : "Sensor sync started";
 }
 
 void InferenceNode::setup_services() {

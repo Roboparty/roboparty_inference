@@ -1,0 +1,7 @@
+# Loaded policy name or full playback entry name. Selection never starts playback.
+string name
+---
+bool success
+uint16 code
+string message
+string selected_entry

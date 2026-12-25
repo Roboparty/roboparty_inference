@@ -21,6 +21,8 @@ find_package(std_msgs REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(std_srvs REQUIRED)
+find_package(builtin_interfaces REQUIRED)
+find_package(rosidl_default_generators REQUIRED)
 find_package(Boost COMPONENTS system)
 find_package(Eigen3 REQUIRED)
 find_package(spdlog REQUIRED)
@@ -67,6 +69,14 @@ target_link_libraries(robot PUBLIC ${PUBLIC_DEPENDENCIES} utils cnpy
 pybind11_add_module(robot_py src/pybind_module.cpp)
 target_link_libraries(robot_py PUBLIC robot)
 
+rosidl_generate_interfaces(${PROJECT_NAME}
+  "msg/RobotStatus.msg" "msg/RobotEvent.msg"
+  "msg/PolicyInfo.msg" "msg/PlaybackEntry.msg" "msg/PolicyCatalog.msg"
+  "srv/SelectPolicy.srv"
+  DEPENDENCIES builtin_interfaces)
+rosidl_get_typesupport_target(typesupport ${PROJECT_NAME} rosidl_typesupport_cpp)
+ament_export_dependencies(rosidl_default_runtime)
+
 add_executable(inference_node src/inference_node.cpp src/ros_interface.cpp src/obs_manager.cpp)
 target_include_directories(inference_node
   PUBLIC 
@@ -76,8 +86,10 @@ target_include_directories(inference_node
   ${ONNXRUNTIME_INCLUDE_DIR}
   ${CNPY_INCLUDE_DIR}
 )
-target_link_libraries(inference_node PUBLIC ${PUBLIC_DEPENDENCIES} utils cnpy robot)
+target_link_libraries(inference_node PUBLIC ${PUBLIC_DEPENDENCIES} utils cnpy robot ${typesupport})
 ament_target_dependencies(inference_node PUBLIC rclcpp std_msgs sensor_msgs geometry_msgs std_srvs)
+
+
 
 set_target_properties(inference_node PROPERTIES LINK_FLAGS "-Wl,--no-as-needed")
 if(ONNXRUNTIME_BUNDLED)

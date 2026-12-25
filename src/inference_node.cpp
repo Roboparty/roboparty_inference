@@ -338,9 +338,6 @@ void InferenceNode::process_switch() {
     clear_obs_history(is_running_.load());
     if (policy_changed) {
         apply_policy_settings();
-        if (is_running_.load() && policies_[entry ? entry->policy : 0].spec.require_reset) {
-            robot_->mark_reset_completed();
-        }
     }
     req.completed = true;
 }

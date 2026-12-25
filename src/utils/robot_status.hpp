@@ -42,8 +42,9 @@ inline int process_exit_code(const std::exception& e) {
 
 inline const std::string& state(bool enabled, bool resetting, bool reset, bool running) {
     if (!enabled) return RobotStatus::DISABLED;
-    if (resetting || !reset) return RobotStatus::ENABLED;
-    return running ? RobotStatus::INFERENCE : RobotStatus::RESET;
+    if (resetting) return RobotStatus::ENABLED;
+    if (running) return RobotStatus::INFERENCE;
+    return reset ? RobotStatus::RESET : RobotStatus::ENABLED;
 }
 
 // All playback entries and policy specs are immutable after node construction.

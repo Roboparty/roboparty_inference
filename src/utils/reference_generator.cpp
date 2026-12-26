@@ -14,8 +14,12 @@ Eigen::Quaternionf yaw_to_quat(float yaw) {
 
 float quat_to_yaw(const Eigen::Quaternionf& quat) {
     const Eigen::Quaternionf q = quat.normalized();
-    return std::atan2(2.0f * (q.w() * q.z() + q.x() * q.y()),
-                      1.0f - 2.0f * (q.y() * q.y() + q.z() * q.z()));
+    // Keep only the twist around world Z. Euler yaw flips when pitch crosses 90
+    // degrees, while the Z twist remains stable during a deep bend.
+    if (!q.coeffs().allFinite()) return 0.0f;
+    const float twist_norm = std::hypot(q.w(), q.z());
+    if (!(twist_norm > 1.0e-6f)) return 0.0f;
+    return 2.0f * std::atan2(q.z(), q.w());
 }
 }  // namespace
 

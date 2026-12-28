@@ -15,7 +15,7 @@
 
 // Joint positions and root poses, in the motion world frame. An idle player holds frame zero.
 void write_pose_window(const MotionLoader& motion, size_t frame, std::vector<float>& out, bool playing = true);
-Eigen::Quaternionf reference_yaw_offset(const Eigen::Quaternionf& reference, const Eigen::Quaternionf& robot);
+Eigen::Quaternionf reference_yaw_offset(const Eigen::Quaternionf& target, const Eigen::Quaternionf& source);
 
 // One topic feeds all policies. Each generator applies its own timeout.
 struct LiveReference {
@@ -40,8 +40,8 @@ public:
 
 private:
     enum class Source { Stand, Live, Motion };
-    void switch_source(Source source, const MotionPose& input, float robot_yaw);
-    MotionPose make_stand_pose(const Eigen::Vector3f& pos, float yaw) const;
+    void switch_source(Source source, const MotionPose& input, const Eigen::Quaternionf& robot);
+    MotionPose make_stand_pose(const Eigen::Vector3f& pos, const Eigen::Quaternionf& robot) const;
 
     std::vector<int> reference_steps_;
     size_t past_steps_ = 0;

@@ -8,30 +8,18 @@
 #include <utility>
 
 namespace {
-Eigen::Quaternionf yaw_to_quat(float yaw) {
-    return Eigen::Quaternionf(Eigen::AngleAxisf(yaw, Eigen::Vector3f::UnitZ()));
-}
-
-float quat_to_yaw(const Eigen::Quaternionf& quat) {
-    const Eigen::Quaternionf q = quat.normalized();
-    // Keep only the twist around world Z. Euler yaw flips when pitch crosses 90
-    // degrees, while the Z twist remains stable during a deep bend.
-    if (!q.coeffs().allFinite()) return 0.0f;
-    const float twist_norm = std::hypot(q.w(), q.z());
-    if (!(twist_norm > 1.0e-6f)) return 0.0f;
-    return 2.0f * std::atan2(q.z(), q.w());
+// Z twist keeps the same heading when a forward bend passes 90 degrees.
+Eigen::Quaternionf heading(const Eigen::Quaternionf& q) {
+    const float norm = std::hypot(q.w(), q.z());
+    if (!q.coeffs().allFinite() || norm <= 1e-6f) return Eigen::Quaternionf::Identity();
+    // Use the same representative for q and -q in the quaternion observations.
+    const float scale = (q.w() < 0 || (q.w() == 0 && q.z() < 0)) ? -norm : norm;
+    return {q.w() / scale, 0.0f, 0.0f, q.z() / scale};
 }
 }  // namespace
 
-Eigen::Quaternionf reference_yaw_offset(const Eigen::Quaternionf& reference, const Eigen::Quaternionf& robot) {
-    const auto heading = [](const Eigen::Quaternionf& q) {
-        Eigen::Vector3f axis = q * Eigen::Vector3f::UnitX();
-        if (axis.head<2>().norm() <= 0.1f) {
-            axis = (axis.z() < 0.0f ? 1.0f : -1.0f) * (q * Eigen::Vector3f::UnitZ());
-        }
-        return yaw_to_quat(std::atan2(axis.y(), axis.x()));
-    };
-    return heading(reference) * heading(robot).conjugate();
+Eigen::Quaternionf reference_yaw_offset(const Eigen::Quaternionf& target, const Eigen::Quaternionf& source) {
+    return heading(target) * heading(source).conjugate();
 }
 
 void write_pose_window(const MotionLoader& motion, size_t frame, std::vector<float>& out, bool playing) {
@@ -60,11 +48,11 @@ ReferenceGenerator::ReferenceGenerator(std::vector<int> reference_steps, float p
 
 std::string ReferenceGenerator::step(const std::vector<float>& robot_quat, const Playback& playback,
                                      const LiveReference& live, std::vector<float>& window) {
-    const float robot_yaw = quat_to_yaw(Eigen::Quaternionf(robot_quat[0], robot_quat[1], robot_quat[2], robot_quat[3]));
+    const Eigen::Quaternionf robot(robot_quat[0], robot_quat[1], robot_quat[2], robot_quat[3]);
     if (std::exchange(realign_, false) && !history_.empty()) {
         // Turning everything rigidly keeps the window positions and changes only the rotations.
         const MotionPose& current = history_[past_steps_];
-        const Eigen::Quaternionf turn = yaw_to_quat(robot_yaw - quat_to_yaw(current.root_quat));
+        const Eigen::Quaternionf turn = reference_yaw_offset(robot, current.root_quat);
         const Eigen::Vector3f pivot(current.root_pos.x(), current.root_pos.y(), 0.0f);
         const auto rotate = [&](MotionPose& pose) {
             pose.root_pos = turn * (pose.root_pos - pivot) + pivot;
@@ -77,7 +65,7 @@ std::string ReferenceGenerator::step(const std::vector<float>& robot_quat, const
         alignment_offset_ = turn * (alignment_offset_ - pivot) + pivot;
     }
     if (history_.empty()) {
-        stand_pose_ = make_stand_pose(Eigen::Vector3f::Zero(), robot_yaw);
+        stand_pose_ = make_stand_pose(Eigen::Vector3f::Zero(), robot);
         history_.assign(history_size_, stand_pose_);
         source_ = Source::Stand;
         transition_step_ = transition_steps_;
@@ -99,7 +87,7 @@ std::string ReferenceGenerator::step(const std::vector<float>& robot_quat, const
     }
     std::string switched;
     if (source != source_ || (source == Source::Motion && motion_generation_ != playback.generation())) {
-        switch_source(source, pose, robot_yaw);
+        switch_source(source, pose, robot);
         motion_generation_ = playback.generation();
         switched = source == Source::Motion ? "motion " + motion->get_name() : source == Source::Live ? "live" : "stand";
     }
@@ -116,12 +104,12 @@ std::string ReferenceGenerator::step(const std::vector<float>& robot_quat, const
     history_.pop_front();
     history_.push_back(std::move(pose));
 
-    // [root positions in the current root's yaw frame, row-major root rotations, joint positions].
+    // [local root positions, row-major root rotations, joint positions].
     const size_t steps = reference_steps_.size();
     const size_t joints = stand_joint_pos_.size();
     const MotionPose& current = history_[past_steps_];
     const Eigen::Vector3f origin(current.root_pos.x(), current.root_pos.y(), 0.0f);
-    const Eigen::Matrix3f to_local = yaw_to_quat(quat_to_yaw(current.root_quat)).toRotationMatrix().transpose();
+    const Eigen::Matrix3f to_local = heading(current.root_quat).conjugate().toRotationMatrix();
     window.resize(steps * (12 + joints));
     for (size_t k = 0; k < steps; ++k) {
         const MotionPose& frame = history_[past_steps_ + reference_steps_[k]];
@@ -133,21 +121,21 @@ std::string ReferenceGenerator::step(const std::vector<float>& robot_quat, const
     return switched;
 }
 
-MotionPose ReferenceGenerator::make_stand_pose(const Eigen::Vector3f& pos, float yaw) const {
-    return {Eigen::Vector3f(pos.x(), pos.y(), stand_height_), yaw_to_quat(yaw), stand_joint_pos_};
+MotionPose ReferenceGenerator::make_stand_pose(const Eigen::Vector3f& pos, const Eigen::Quaternionf& robot) const {
+    return {Eigen::Vector3f(pos.x(), pos.y(), stand_height_), heading(robot), stand_joint_pos_};
 }
 
-void ReferenceGenerator::switch_source(Source source, const MotionPose& input, float robot_yaw) {
+void ReferenceGenerator::switch_source(Source source, const MotionPose& input, const Eigen::Quaternionf& robot) {
     source_ = source;
     transition_start_ = history_.back();
     transition_step_ = 0;
     const MotionPose& start = transition_start_;
     if (source == Source::Stand) {
-        stand_pose_ = make_stand_pose(start.root_pos, robot_yaw);
+        stand_pose_ = make_stand_pose(start.root_pos, robot);
         return;
     }
     // Align the input's XY and yaw with the latest pose; keep its height.
-    alignment_yaw_ = yaw_to_quat(quat_to_yaw(start.root_quat) - quat_to_yaw(input.root_quat));
+    alignment_yaw_ = reference_yaw_offset(start.root_quat, input.root_quat);
     alignment_offset_ = start.root_pos - alignment_yaw_ * input.root_pos;
     alignment_offset_.z() = 0.0f;
 }

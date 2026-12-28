@@ -14,7 +14,7 @@
 #include <vector>
 
 // Joint positions and root poses, in the motion world frame. An idle player holds frame zero.
-void write_pose_window(const MotionLoader& motion, size_t frame, std::vector<float>& out, bool playing = true);
+void write_pose_window(const MotionLoader& motion, size_t frame, std::vector<float>& out, bool playing);
 Eigen::Quaternionf reference_yaw_offset(const Eigen::Quaternionf& target, const Eigen::Quaternionf& source);
 
 // One topic feeds all policies. Each generator applies its own timeout.
@@ -34,6 +34,8 @@ public:
     void reset() { history_.clear(); }
     // On the next step the reference turns to the robot's yaw, keeping its progress.
     void realign() { realign_ = true; }
+    // The current frame trails the playback clock by the blend and the window lookahead.
+    float motion_delay() const { return transition_steps_ * policy_dt_ + future_steps_ * policy_dt_; }
     // robot_quat is the measured wxyz orientation. Returns the new source's name when it changed.
     std::string step(const std::vector<float>& robot_quat, const Playback& playback,
                      const LiveReference& live, std::vector<float>& window);
@@ -41,14 +43,11 @@ public:
 private:
     enum class Source { Stand, Live, Motion };
     void switch_source(Source source, const MotionPose& input, const Eigen::Quaternionf& robot);
-    MotionPose make_stand_pose(const Eigen::Vector3f& pos, const Eigen::Quaternionf& robot) const;
 
     std::vector<int> reference_steps_;
     size_t past_steps_ = 0;
-    size_t history_size_ = 0;
+    int future_steps_ = 0;
     float policy_dt_;
-    float stand_height_;
-    std::vector<float> stand_joint_pos_;
     int transition_steps_;
     std::chrono::duration<double> live_timeout_;
     bool realign_ = false;

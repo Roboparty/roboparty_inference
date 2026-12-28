@@ -38,12 +38,13 @@ void write_pose_window(const MotionLoader& motion, size_t frame, std::vector<flo
 
 ReferenceGenerator::ReferenceGenerator(std::vector<int> reference_steps, float policy_dt, float stand_height,
                                        std::vector<float> stand_joint_pos, int transition_steps, double live_timeout)
-    : reference_steps_(std::move(reference_steps)), policy_dt_(policy_dt), stand_height_(stand_height),
-      stand_joint_pos_(std::move(stand_joint_pos)), transition_steps_(transition_steps),
+    : reference_steps_(std::move(reference_steps)), policy_dt_(policy_dt), transition_steps_(transition_steps),
       live_timeout_(live_timeout) {
+    stand_pose_.root_pos.z() = stand_height;
+    stand_pose_.joint_pos = std::move(stand_joint_pos);
     const auto [first, last] = std::minmax_element(reference_steps_.begin(), reference_steps_.end());
     past_steps_ = static_cast<size_t>(std::max(0, -*first));
-    history_size_ = past_steps_ + static_cast<size_t>(std::max(0, *last)) + 1;
+    future_steps_ = std::max(0, *last);
 }
 
 std::string ReferenceGenerator::step(const std::vector<float>& robot_quat, const Playback& playback,
@@ -65,8 +66,9 @@ std::string ReferenceGenerator::step(const std::vector<float>& robot_quat, const
         alignment_offset_ = turn * (alignment_offset_ - pivot) + pivot;
     }
     if (history_.empty()) {
-        stand_pose_ = make_stand_pose(Eigen::Vector3f::Zero(), robot);
-        history_.assign(history_size_, stand_pose_);
+        stand_pose_.root_pos.head<2>().setZero();
+        stand_pose_.root_quat = heading(robot);
+        history_.assign(past_steps_ + future_steps_ + 1, stand_pose_);
         source_ = Source::Stand;
         transition_step_ = transition_steps_;
     }
@@ -106,7 +108,7 @@ std::string ReferenceGenerator::step(const std::vector<float>& robot_quat, const
 
     // [local root positions, row-major root rotations, joint positions].
     const size_t steps = reference_steps_.size();
-    const size_t joints = stand_joint_pos_.size();
+    const size_t joints = stand_pose_.joint_pos.size();
     const MotionPose& current = history_[past_steps_];
     const Eigen::Vector3f origin(current.root_pos.x(), current.root_pos.y(), 0.0f);
     const Eigen::Matrix3f to_local = heading(current.root_quat).conjugate().toRotationMatrix();
@@ -121,17 +123,14 @@ std::string ReferenceGenerator::step(const std::vector<float>& robot_quat, const
     return switched;
 }
 
-MotionPose ReferenceGenerator::make_stand_pose(const Eigen::Vector3f& pos, const Eigen::Quaternionf& robot) const {
-    return {Eigen::Vector3f(pos.x(), pos.y(), stand_height_), heading(robot), stand_joint_pos_};
-}
-
 void ReferenceGenerator::switch_source(Source source, const MotionPose& input, const Eigen::Quaternionf& robot) {
     source_ = source;
     transition_start_ = history_.back();
     transition_step_ = 0;
     const MotionPose& start = transition_start_;
     if (source == Source::Stand) {
-        stand_pose_ = make_stand_pose(start.root_pos, robot);
+        stand_pose_.root_pos.head<2>() = start.root_pos.head<2>();
+        stand_pose_.root_quat = heading(robot);
         return;
     }
     // Align the input's XY and yaw with the latest pose; keep its height.

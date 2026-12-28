@@ -7,7 +7,6 @@
 #include <cctype>
 #include <cmath>
 #include <limits>
-#include <string_view>
 #include <utility>
 
 namespace {
@@ -152,7 +151,6 @@ InferenceNode::PlaybackInputs InferenceNode::build_obs_plan(PolicyRuntime& polic
     const size_t joints = joint_num_;
     using Format = MotionLoader::Format;
     const size_t window = spec.reference_steps.size() * (12 + joints);
-    constexpr std::string_view proprio = "partymimic_proprio";
     const ObsSource sources[] = {
         {"ang_vel", 3, &InferenceNode::get_ang_vel_obs, project_ang_vel},
         {"gravity_b", 3, &InferenceNode::get_gravity_b_obs, project_gravity_b},
@@ -167,20 +165,20 @@ InferenceNode::PlaybackInputs InferenceNode::build_obs_plan(PolicyRuntime& polic
         {"latent", 0, &InferenceNode::get_latent_obs, nullptr, true},
         {"motion_beyondmimic", 2 * joints, &InferenceNode::get_joint_reference_obs, nullptr, true, Format::JointState},
         {"motion_mimiclite", window, &InferenceNode::get_reference_window_obs, nullptr, true, Format::Reference},
-        {proprio, 3 * joints + 6, &InferenceNode::get_proprio_obs, nullptr, true},
+        {"partymimic_proprio", 3 * joints + 6, &InferenceNode::get_proprio_obs, nullptr, true},
         {"partymimic_quat", 8, &InferenceNode::get_aligned_quat_obs, nullptr, true, Format::PoseWindow},
         {"motion_partymimic", 0, &InferenceNode::get_pose_window_obs, nullptr, true, Format::PoseWindow},
     };
 
     PlaybackInputs inputs;
-    const auto bind_source = [&](std::string_view name, size_t capacity, size_t dim = 0) {
+    const auto bind_source = [&](const std::string& name, size_t capacity, size_t dim) {
         const auto it = std::find_if(std::begin(sources), std::end(sources),
-                                     [name](const auto& source) { return source.name == name; });
-        if (it == std::end(sources)) throw std::runtime_error("Unsupported obs source: " + std::string(name));
+                                     [&name](const auto& source) { return source.name == name; });
+        if (it == std::end(sources)) throw std::runtime_error("Unsupported obs source: " + name);
         auto source = *it;
         if (!source.dim) source.dim = dim;
-        if (dim && dim != source.dim) {
-            throw std::runtime_error(layout_name + " '" + std::string(name) + "' size must be " + std::to_string(source.dim));
+        if (dim != source.dim) {
+            throw std::runtime_error(layout_name + " '" + name + "' size must be " + std::to_string(source.dim));
         }
         if (source.motion) {
             if (inputs.motion && inputs.motion != source.motion) {
@@ -218,12 +216,6 @@ InferenceNode::PlaybackInputs InferenceNode::build_obs_plan(PolicyRuntime& polic
             int& dim = name == "latent" ? inputs.latent_dim : perception_obs_num_;
             if (dim && dim != field.size) throw std::runtime_error(layout_name + " inconsistent size for " + name);
             dim = field.size;
-        }
-        if (name == proprio && policy.proprio_channels.empty()) {
-            // Sample the components first. Only the packed frame needs a playback-local history.
-            for (const auto* part : {"dof_pos", "dof_vel", "ang_vel", "gravity_b", "prev_action"}) {
-                policy.proprio_channels.push_back(bind_source(part, 1));
-            }
         }
         const auto& taps = field.taps;
         const int max_tap = taps.empty() ? spec.frame_stack - 1 : *std::max_element(taps.begin(), taps.end());
@@ -338,12 +330,15 @@ void InferenceNode::get_reference_window_obs(std::vector<float>& segment) {
 
 void InferenceNode::get_proprio_obs(std::vector<float>& segment) {
     const auto& policy = active_policy();
+    const auto& spec = policy.spec;
+    const size_t n = joint_num_;
     float* out = segment.data();
-    for (const auto index : policy.proprio_channels) {
-        const auto& part = obs_channels_[index];
-        part.source.write(policy.spec, part.latest(), out);
-        out += part.source.dim;
-    }
+    // PartyMimic keeps complete proprio frames in a separate history from the quaternion pairs.
+    project_dof_pos(spec, joints_.position.data(), out, n);
+    project_dof_vel(spec, joints_.velocity.data(), out + n, n);
+    project_ang_vel(spec, imu_.ang_vel.data(), out + 2 * n, 3);
+    project_gravity_b(spec, gravity_b_.data(), out + 2 * n + 3, 3);
+    std::copy_n(policy.ctx.output_buffer.data(), n, out + 2 * n + 6);
 }
 
 void InferenceNode::get_aligned_quat_obs(std::vector<float>& segment) {

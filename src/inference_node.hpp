@@ -66,7 +66,6 @@ struct ObsChannel {
     size_t head = 0;
     size_t valid_count = 0;
 
-    const float* latest() const { return frames[head].data(); }
     void clear() {
         head = 0;
         valid_count = 0;
@@ -91,7 +90,6 @@ class InferenceNode : public rclcpp::Node {
     struct PolicyRuntime {
         PolicySpec spec;
         std::vector<size_t> scoped_obs_channels;
-        std::vector<size_t> proprio_channels;
         std::vector<ObsIndex> obs_indices;
         int obs_dim = 0;
         ModelContext ctx;

@@ -487,14 +487,19 @@ RobotStatus InferenceNode::make_status_locked() {
     status.resetting = enabled && reset_thread_running_;
     const bool reset = robot_->ready_state_.load() == RobotInterface::ReadyState::Reset;
     status.state = robot_status::state(enabled, status.resetting, reset, is_running_);
-    const Playback::Entry* active = nullptr;
     {
         std::lock_guard<std::mutex> pending(pending_switch_mutex_);
         status.switch_pending = pending_switch_.type != SwitchRequestType::None && !pending_switch_.completed;
         std::lock_guard<std::mutex> guard(interrupt_mutex_);
-        active = playback_.active();
-        status.active_policy = policies_[active ? active->policy : 0].spec.name;
-        status.playback_progress = playback_progress(active, playback_.time(), policy_dt_);
+        const auto* active = playback_.active();
+        const auto& policy = active_policy();
+        status.active_policy = policy.spec.name;
+        float time = playback_.time();
+        if (active && active->motion && policy.reference_generator) {
+            // advance() already points to the next inference step.
+            time -= policy_dt_ + policy.reference_generator->motion_delay();
+        }
+        status.playback_progress = playback_progress(active, time, policy_dt_);
         robot_status::fill_playback(status, playback_, switch_graph_, active, selected_entry_idx_);
     }
     return status;

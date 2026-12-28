@@ -220,19 +220,15 @@ void InferenceNode::reset_runtime_state(bool keep_active_entry) {
     finish_switch(true);
     std::unique_lock<std::mutex> mode_lock(mode_mutex_);
     std::unique_lock<std::mutex> control_lock(control_mutex_);
-    const size_t preserved_entry = playback_.active() ? selected_entry_idx_.load() : Playback::initial;
     {
         std::lock_guard<std::mutex> lock(interrupt_mutex_);
-        if (keep_active_entry && playback_.active()) playback_.rewind();
+        if (keep_active_entry) playback_.rewind();
         else playback_.stop();
-    }
-    const PolicySpec& base = active_policy().spec;
-    {
-        std::lock_guard<std::mutex> lock(interrupt_mutex_);
         has_interrupt_target_ = false;
-        const auto& angles = base.joint_default_angle;
+        const auto& angles = active_policy().spec.joint_default_angle;
         std::copy(angles.end() - interrupt_q_.size(), angles.end(), interrupt_q_.begin());
     }
+    const PolicySpec& base = active_policy().spec;
     {
         std::unique_lock<std::mutex> lock(cmd_mutex_);
         cmd_vel_.fill(0.0f);
@@ -264,8 +260,6 @@ void InferenceNode::reset_runtime_state(bool keep_active_entry) {
         for (size_t i = playback_.size(); i-- > 0;) {
             use_entry_files(playback_.entry(i));
         }
-    } else if (preserved_entry != Playback::initial) {
-        selected_entry_idx_ = preserved_entry;
     }
     request_depth_history_reset();
 }
@@ -335,10 +329,10 @@ void InferenceNode::process_switch() {
         else playback_.stop();
     }
     if (entry) use_entry_files(*entry);
-    clear_obs_history(is_running_.load());
-    if (policy_changed) {
-        apply_policy_settings();
-    }
+    // MimicLite blends reference changes while the same policy keeps running.
+    const bool running = is_running_.load();
+    if (!running || policy_changed || !active_policy().reference_generator) clear_obs_history(running);
+    if (policy_changed) apply_policy_settings();
     req.completed = true;
 }
 
@@ -547,7 +541,10 @@ void InferenceNode::infer_once() {
     publish_imu(imu_);
     publish_joint_states(joints_, joint_state_msg_);
     gather_obs_history(policy, policy.ctx.input_buffer);
-    playback_.advance(policy_dt_);
+    {
+        std::lock_guard<std::mutex> lock(interrupt_mutex_);  // ROS reads the playback clock under this lock.
+        playback_.advance(policy_dt_);
+    }
 
     policy.ctx.run();
     const auto& actions = policy.ctx.output_buffer;

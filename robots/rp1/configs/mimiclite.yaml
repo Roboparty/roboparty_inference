@@ -3,7 +3,7 @@ motions: ["boxing.npz"]
 reference_steps: [-8, -4, -2, 0, 1, 2, 3, 4]
 stand_height: 0.78
 transition_steps: 150
-obs_layout: "motion_mimiclite:320@0, root_quat:4@0, ang_vel:3@0|1|2|3|4|8|16, gravity_b:3@0|1|2|3|4|8|16, dof_pos:28@0|1|2|3|4|8|16, dof_vel:28@0|1|2|3|4|8|16, last_action:28@0|1|2"
+obs_layout: "motion_mimiclite:320@0, root_quat:4@0, ang_vel:3@0|1|2|3|4|8|16, gravity_b:3@0|1|2|3|4|8|16, dof_pos:28@0|1|2|3|4|8|16, dof_vel:28@0|1|2|3|4|8|16, prev_action:28@0|1|2"
 frame_stack: 17
 obs_stack_order: "obs_major"
 act_alpha: 1.0

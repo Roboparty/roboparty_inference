@@ -1,6 +1,11 @@
 policies:
   - default
   - wave
+  - amp
+  - soft
 
 initial: default
 transition_duration: 0.25
+transitions:
+  - "default <-> *"
+  - "amp <-> soft"

@@ -1,5 +1,6 @@
 policies:
   - default
+  - amp
   - wave
   - ref: wave
     name: dance0

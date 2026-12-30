@@ -458,6 +458,7 @@ void InferenceNode::publish_policy_catalog() {
         auto& info = catalog.policies.emplace_back();
         info.name = policies_[i].spec.name;
         info.model = policies_[i].spec.model;
+        info.clip_cmd.assign(policies_[i].spec.clip_cmd.begin(), policies_[i].spec.clip_cmd.end());
         for (size_t j = 0; j < policies_.size(); ++j) {
             if (switch_graph_[i][j]) info.transitions.push_back(policies_[j].spec.name);
         }
